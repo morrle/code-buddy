@@ -166,5 +166,7 @@ jobs:
         run: |
           ls -lh release-assets
           gh release create "${GITHUB_REF_NAME}" release-assets/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --verify-tag \
             --title "code-buddy ${GITHUB_REF_NAME}" \
             --generate-notes
