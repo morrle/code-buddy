@@ -34,17 +34,12 @@ jobs:
           idf.py set-target esp32s3
           idf.py build
 
-      - name: Package firmware binaries & merged image
+      - name: Package merged firmware image & SHA256
         shell: bash
         run: |
           set -euo pipefail
           source /opt/esp/idf/export.sh
           mkdir -p dist/firmware
-          cp firmware/build/zectrix_note4_dashboard.bin dist/firmware/
-          cp firmware/build/bootloader/bootloader.bin dist/firmware/
-          cp firmware/build/partition_table/partition-table.bin dist/firmware/
-          cp firmware/build/ota_data_initial.bin dist/firmware/
-          cp firmware/build/flash_args dist/firmware/
 
           # Generate a single merged image flashable at offset 0x0
           (
@@ -56,7 +51,7 @@ jobs:
 
           (
             cd dist/firmware
-            sha256sum *.bin > firmware-esp32s3.sha256
+            sha256sum code-buddy-esp32s3-merged.bin > code-buddy-esp32s3-merged.bin.sha256
           )
           ls -lh dist/firmware
 
@@ -77,20 +72,23 @@ jobs:
             os: macos-latest
             target: aarch64-apple-darwin
             artifact: code-buddy-macos-arm64
+            filename: code-buddy-macos-arm64
             run_tests: true
-            archive: tar.gz
+            platform: macos
           - name: macOS x86_64
             os: macos-latest
             target: x86_64-apple-darwin
             artifact: code-buddy-macos-x86_64
+            filename: code-buddy-macos-x86_64
             run_tests: false
-            archive: tar.gz
+            platform: macos
           - name: Windows x86_64
             os: windows-latest
             target: x86_64-pc-windows-msvc
             artifact: code-buddy-windows-x86_64
+            filename: code-buddy-windows-x86_64.exe
             run_tests: true
-            archive: zip
+            platform: windows
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
@@ -116,30 +114,30 @@ jobs:
         working-directory: cli
         run: cargo build --release --locked --target ${{ matrix.target }}
 
-      - name: Package CLI archive (macOS)
-        if: matrix.archive == 'tar.gz'
+      - name: Stage CLI binary & SHA256 (macOS)
+        if: matrix.platform == 'macos'
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p dist/cli
-          BIN="cli/target/${{ matrix.target }}/release/code-buddy"
-          chmod +x "$BIN"
-          tar -czf "dist/cli/${{ matrix.artifact }}.tar.gz" -C "$(dirname "$BIN")" code-buddy
+          cp "cli/target/${{ matrix.target }}/release/code-buddy" "dist/cli/${{ matrix.filename }}"
+          chmod +x "dist/cli/${{ matrix.filename }}"
           (
             cd dist/cli
-            shasum -a 256 "${{ matrix.artifact }}.tar.gz" > "${{ matrix.artifact }}.tar.gz.sha256"
+            shasum -a 256 "${{ matrix.filename }}" > "${{ matrix.filename }}.sha256"
           )
+          ls -lh dist/cli
 
-      - name: Package CLI archive (Windows)
-        if: matrix.archive == 'zip'
+      - name: Stage CLI binary & SHA256 (Windows)
+        if: matrix.platform == 'windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist/cli | Out-Null
-          $bin = "cli/target/${{ matrix.target }}/release/code-buddy.exe"
-          $zip = "dist/cli/${{ matrix.artifact }}.zip"
-          Compress-Archive -Path $bin -DestinationPath $zip -Force
-          $hash = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLower()
-          "$hash  ${{ matrix.artifact }}.zip" | Out-File -FilePath "$zip.sha256" -Encoding ascii
+          $dst = "dist/cli/${{ matrix.filename }}"
+          Copy-Item "cli/target/${{ matrix.target }}/release/code-buddy.exe" -Destination $dst -Force
+          $hash = (Get-FileHash -Path $dst -Algorithm SHA256).Hash.ToLower()
+          "$hash  ${{ matrix.filename }}" | Out-File -FilePath "$dst.sha256" -Encoding ascii
+          Get-ChildItem dist/cli
 
       - name: Upload CLI artifact
         uses: actions/upload-artifact@v4
@@ -166,6 +164,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          ls -lh release-assets
           gh release create "${GITHUB_REF_NAME}" release-assets/* \
             --title "code-buddy ${GITHUB_REF_NAME}" \
             --generate-notes
