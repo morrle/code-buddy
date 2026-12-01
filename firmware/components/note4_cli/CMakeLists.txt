@@ -23,6 +23,7 @@ idf_component_register(
         esp_partition
         app_update
         esp_system
+        esp_pm
         esp_timer
         esp_wifi
         esp_netif

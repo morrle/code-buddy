@@ -17,7 +17,65 @@
 
 **code-buddy** is a custom, low-power firmware and desktop plugin platform designed for the **Zectrix Note 4** (`ESP32-S3` + 4.2" `400×300` monochrome `SSD2683` e-paper display). It turns your e-paper desk device into a customizable developer companion with hot-swappable single-file desktop plugins (`.n4p`), a permanent real-time terminal / system-monitor Minus-One screen, resilient background network synchronization, and voice chimes.
 
-> **Companion CLI Included**: See [`cli/`](./cli/README.md) for the cross-platform Rust CLI (`code-buddy`) supporting BLE, Wi-Fi (mDNS + HTTP/WebSocket), and USB-Serial/JTAG to stream logs/text to the Minus-One screen, manage `.n4p` desktop plugins, configure Wi-Fi/location, and back up firmware.
+> **Companion CLI Included**: See [`cli/`](./cli/README.md) for the cross-platform Rust CLI (`code-buddy`) supporting BLE, Wi-Fi (mDNS + HTTP/WebSocket), and USB-Serial/JTAG to stream logs/text to the Minus-One screen, run the **Multi-Agent Hooks Hub** for Desktop 2, manage `.n4p` desktop plugins, configure Wi-Fi/location, and back up firmware.
+
+---
+
+## Desktops Overview & Previews
+
+code-buddy decouples desktop screens into hot-swappable single-file `.n4p` plugins. Out of the box, two flagship desktops cover daily desk utility and real-time AI coding agent monitoring:
+
+### Desktop 1 — Weather & Clock Dashboard (`desktop1_weather.n4p`)
+
+The default daily standby desktop (~3.5 KB `.n4p`), designed for distraction-free glanceability and **multi-day battery standby**:
+
+- **Crisp Time & Lunar Calendar**: High-contrast 62px clock (`12h`/`24h`), date, weekday, and 1900–2099 Chinese lunar calendar (toggleable in Settings), backed by `PCF8563` RTC + SNTP/HTTPS time sync.
+- **Live Weather, AQI & 3-Day Forecast**: Current temperature, humidity, WMO weather icon, inverted AQI quality badge (`优`/`良`/…), and 3-day outlook via Open-Meteo (with NVS offline cache).
+- **Daily Quote & Hourly Chimes**: Online daily quote (`Hitokoto` / `Jinrishici`) and optional Mandarin hourly voice chimes via on-demand powered `ES8311` codec (auto-shuts down I2S/PA immediately after speaking).
+- **Multi-Day Battery Standby**: Combines ESP32-S3 DFS (`160→40 MHz`), FreeRTOS tickless automatic light sleep (automatically paused while USB is connected), BLE modem sleep (`+3 dBm`), on-demand Wi-Fi (`esp_wifi_stop` between syncs), and shadow-diffed partial refreshes.
+
+<p align="center">
+  <img src="./docs/images/desktop1_weather.png" alt="Desktop 1 - Weather & Clock Dashboard on Zectrix Note 4" width="600" />
+</p>
+
+### Desktop 2 — Multi-Agent Task Board (`desktop2_agent.n4p`)
+
+A dedicated real-time monitor for AI coding agents running on your computer, turning the e-paper display into an always-visible **Agent Mission Control**:
+
+- **Multi-Agent Unified Monitoring**: Simultaneously tracks concurrent tasks from **Codex (Desktop / CLI)**, **Antigravity (AGY)**, and **ZCode CLI** via non-destructive Hooks (`code-buddy agent init --all`) aggregated by a lightweight local Hub (`code-buddy agent serve`) and pushed over **Wi-Fi / BLE / USB**.
+- **High-Contrast 1bpp Priority Alerting**: Urgent tasks automatically sort to the top with unmistakable visual cues so you immediately notice when an agent needs your attention:
+  - **Approval (`待审批`)**: Solid 4px left alert bar + inverted lock pill + top `! 需处理 N` summary badge when an agent requests permission (e.g. shell command / git push).
+  - **Confirm (`待确认`)**: Solid 4px left alert bar + inverted `? 待确认` pill when the LLM asks a clarifying question waiting for your reply.
+  - **Error (`异常中断`)**: Dashed left alert bar + inverted `× 异常中断` pill on tool failures, cancellations, or upstream errors.
+  - **Running (`执行中`)**: Outlined pill showing live step details and an on-device **15s local elapsed timer (`MM:SS`)** that ticks without spamming network pushes.
+  - **Done (`已完成`)**: Automatically pruned when total tasks exceed 12, or cleared anytime with a **double-click on `OK`** (synced back to the local Hub).
+- **Multi-Page Pagination & Smart Truncation**: Displays 4 tasks per page (up to 16 tasks / 4 pages). Short-press `UP` / `DOWN` to flip pages (`1/3`), with UTF-8 pixel-width truncation (`...`) preventing any overlap with status pills or timers.
+- **Built for Continuous Long Runs**: Uses PSRAM-backed buffers + external mbedTLS allocation, automatic Wi-Fi exponential-backoff reconnect in `always_on` mode, 800ms push coalescing, and shadow-diffed EPD skip so idle heartbeats never cause unnecessary screen flashes.
+
+<p align="center">
+  <img src="./docs/images/desktop2_agent.png" alt="Desktop 2 - Multi-Agent Task Board (Urgent Alerts & Pagination)" width="600" />
+  <br />
+  <em>Multi-agent alerts, error states, running progress, and 3-page pagination (Codex · Antigravity · ZCode)</em>
+</p>
+
+<p align="center">
+  <img src="./docs/images/desktop2_agent_running.png" alt="Desktop 2 - Multi-Agent Task Board (All Running)" width="600" />
+  <br />
+  <em>All-running live monitoring view with per-agent counts and local elapsed timers</em>
+</p>
+
+**Quick start for Desktop 2 (Agent Monitoring):**
+
+```bash
+# 1. Install Desktop 2 plugin onto your Note 4 (slot 2)
+code-buddy desktop add plugins/dist/desktop2_agent.n4p
+
+# 2. Initialize Hooks for Codex / Antigravity / ZCode (non-destructive, creates .bak)
+code-buddy agent init --all
+
+# 3. Start the local Agent Hub & push live task status to Note 4 (add --demo to preview 10 sample tasks)
+code-buddy agent serve
+```
 
 ---
 
@@ -25,8 +83,8 @@
 
 - **Decoupled Single-File Desktop Plugins (`.n4p`)**
   - Desktop pages are completely decoupled from the base firmware. Develop a desktop as a single `manifest.json` (or split `layout.json`, `data_sources.json`, and `assets/*.png`) and pack it into a single `.n4p` file via `plugins/tools/pack_plugin.py`.
-  - Ships with **Desktop 1 (`desktop1_weather.n4p`, ~3.5 KB)**: crisp 62px clock (12h/24h), 1900–2099 Chinese lunar calendar, Open-Meteo live weather & AQI badge, 3-day forecast, and online daily quote.
-  - Supports generic `http_json` data sources so new desktops can fetch arbitrary REST APIs without recompiling firmware.
+  - Ships with **Desktop 1 (`desktop1_weather.n4p`, ~3.5 KB)** and **Desktop 2 (`desktop2_agent.n4p`)** for live multi-agent task monitoring.
+  - Supports both pull-based `http_json` data sources and real-time CLI push (`desktop.push_data`) with paginated items and local ticking timers — **no firmware recompilation required**.
 - **Transactional Plugin Updates & Automatic Rollback**
   - Up to 8 desktop slots stored on the 5.875 MB SPIFFS `assets` partition (`/storage/slot_<N>.n4p`).
   - Every add/replace validates the `N4P1` header, API version, IEEE CRC32, JSON schema, and asset bounds, then performs an **in-memory dry-run render** before touching flash.
@@ -72,11 +130,14 @@ code-buddy/
 ├── cli/                                   # Companion Rust CLI (macOS & Windows, BLE/Wi-Fi/USB)
 ├── plugins/                               # Standalone desktop plugin workspace
 │   ├── README.md                          # Plugin authoring, packaging & rollback guide
-│   ├── desktop1_weather/                  # Default Desktop 1 plugin source (manifest.json)
-│   ├── dist/desktop1_weather.n4p          # Packaged single-file Desktop 1 plugin
+│   ├── desktop1_weather/                  # Default Desktop 1 source (manifest.json)
+│   ├── desktop2_agent/                    # Desktop 2 Multi-Agent Task Board source & 1bpp icons
+│   ├── dist/                              # Packaged single-file .n4p plugins (desktop1 & desktop2)
 │   └── tools/pack_plugin.py               # Multi-file -> single .n4p packager & verifier
+├── docs/images/                           # Device & desktop preview screenshots
 └── prototype/
-    └── desktop1.html                      # Interactive 400×300 Desktop 1 layout prototype
+    ├── desktop1.html                      # Interactive 400×300 Desktop 1 layout prototype
+    └── desktop2_agent.html                # Interactive 400×300 Desktop 2 Agent Task Board prototype
 ```
 
 ---
@@ -122,13 +183,18 @@ Built for **Zectrix Note 4** (`ESP32-S3 QFN56`):
 
 | Context | Action | Behavior |
 | :--- | :--- | :--- |
-| **Desktop 1** | Short press `UP` | Enter permanent **Minus-One Screen** (System Monitor / Live Stream) |
-| **Minus-One Screen** | Short press `DOWN` | Return to Desktop 1 |
-| **Desktops** | Short press `UP` / `DOWN` | Switch between installed `.n4p` desktop slots |
-| **Desktops** | Short press `OK` | Open **Settings** menu |
+| **Global** | **Long press `UP + DOWN` (3.0s)** | Safe shutdown (clear e-paper display & cut battery latch) |
+| **Desktops** | **Long press `OK` (1.5s)** | Open on-device **Settings** menu |
+| **Desktop 1** | **Long press `UP` (1.5s)** | Enter permanent **Minus-One Screen** (System Monitor / Live Stream) |
+| **Minus-One Screen** | **Long press `DOWN` (1.5s)** | Return to Desktop 1 |
+| **Minus-One Screen** | Short press `OK` | Clear active CLI text stream & return to System Monitor |
+| **Desktops** | **Long press `UP` / `DOWN` (1.5s)** | Switch between installed `.n4p` desktop slots |
+| **Desktops** | Short press `UP` / `DOWN` | In-desktop paging / selection (e.g. turn task pages `1/3` on Desktop 2) |
+| **Desktops** | Short press `OK` | Trigger manual network sync & full screen refresh |
+| **Desktops** | **Double-click `OK`** | In-desktop quick action (e.g. clear completed Agent tasks on Desktop 2) |
 | **Settings** | Short press `UP` / `DOWN` | Move cursor / adjust value |
 | **Settings** | Short press `OK` | Enter submenu / toggle / confirm action |
-| **Settings** | **Long press `UP` (1.0s)** | Go back to parent menu (or exit Settings from root) |
+| **Settings** | **Long press `UP` or `OK` (1.5s)** | Go back to parent menu (or exit Settings from root) |
 
 ---
 
@@ -183,6 +249,8 @@ See [plugins/README.md](./plugins/README.md) for the complete schema, supported 
 - [x] Permanent Minus-One Screen (system gauges + UTF-8 live text stream viewer)
 - [x] Single-file `.n4p` desktop plugin runtime & transactional rollback manager
 - [x] Companion Rust CLI subproject (push/replace `.n4p` plugins, live log/WebSocket/HTTP text streaming, device diagnostics over BLE/Wi-Fi/USB)
+- [x] Desktop 2 Multi-Agent Task Board (`desktop2_agent.n4p`) + CLI Hooks Hub for Codex, Antigravity & ZCode
+- [x] Multi-day standby power & long-run stability hardening (tickless light sleep, BLE modem sleep, PSRAM TLS offload, shadow-diff EPD skip, Wi-Fi auto-reconnect)
 - [ ] Additional community desktop plugins (Pomodoro, GitHub/CI monitor, Calendar/Todo)
 - [ ] Over-the-Air (OTA) firmware updates
 

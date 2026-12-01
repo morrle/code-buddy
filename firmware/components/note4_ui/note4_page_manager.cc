@@ -102,7 +102,7 @@ esp_err_t Note4PageManager::RenderPartial(StatusBarState status) {
     if (epd_ == nullptr) {
         return ESP_ERR_INVALID_STATE;
     }
-    if (!has_base_frame_ || partial_count_ >= kMaxPartialBeforeFull) {
+    if (!has_base_frame_) {
         return RenderFull(status);
     }
 
@@ -112,6 +112,25 @@ esp_err_t Note4PageManager::RenderPartial(StatusBarState status) {
     Note4StatusBar::Render(canvas_, status);
     if (ActivePage() != nullptr) {
         ActivePage()->Render(canvas_, Note4StatusBar::kContentRect);
+    }
+
+    // Skip hardware EPD refresh completely when the rendered frame is identical
+    // to what is already on screen (eliminates idle heartbeat flashes & wear).
+    if (zectrix_epd_matches_shadow_1bpp(epd_, canvas_.data(), canvas_.size())) {
+        return ESP_OK;
+    }
+
+    if (partial_count_ >= kMaxPartialBeforeFull) {
+        esp_err_t err = zectrix_epd_power_on(epd_);
+        if (err == ESP_OK) {
+            err = zectrix_epd_refresh_full_1bpp(epd_, canvas_.data(), canvas_.size());
+        }
+        zectrix_epd_power_off(epd_);
+        if (err == ESP_OK) {
+            has_base_frame_ = true;
+            partial_count_ = 0;
+        }
+        return err;
     }
 
     const zectrix_epd_rect_t full_rect = {0, 0, Note4Canvas::kWidth,
@@ -152,6 +171,11 @@ esp_err_t Note4PageManager::RefreshStatusBarPartial(StatusBarState status) {
         Note4StatusBar::kRect.width,
         Note4StatusBar::kRect.height,
     };
+
+    if (zectrix_epd_matches_shadow_rect_1bpp(epd_, &epd_rect, patch.data(),
+                                             patch.size())) {
+        return ESP_OK;
+    }
 
     esp_err_t err = zectrix_epd_power_on(epd_);
     if (err == ESP_OK) {

@@ -167,18 +167,20 @@ esp_err_t Note4CliMdns::Start(const std::string& instance_name,
     setsockopt(s, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof(loop));
 
     struct timeval tv = {};
-    tv.tv_sec = 0;
-    tv.tv_usec = 500000;  // 500ms recv timeout so Stop() is prompt
+    tv.tv_sec = 1;
+    tv.tv_usec = 0;  // 1s recv timeout balances prompt Stop() and low idle wakeups
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
-    sock_ = s;
+    sock_.store(s, std::memory_order_release);
     running_.store(true, std::memory_order_release);
     task_running_.store(true, std::memory_order_release);
     if (xTaskCreate(TaskEntry, "note4_mdns", 4096, this, 3, &task_) != pdPASS) {
         running_.store(false, std::memory_order_release);
         task_running_.store(false, std::memory_order_release);
-        close(sock_);
-        sock_ = -1;
+        const int fd = sock_.exchange(-1, std::memory_order_acq_rel);
+        if (fd >= 0) {
+            close(fd);
+        }
         return ESP_ERR_NO_MEM;
     }
 
@@ -193,7 +195,8 @@ void Note4CliMdns::UpdateIp(uint32_t ipv4_addr_net_order) {
         std::lock_guard<std::mutex> lock(mutex_);
         ipv4_net_ = ipv4_addr_net_order;
     }
-    if (running_.load(std::memory_order_acquire) && sock_ >= 0 &&
+    if (running_.load(std::memory_order_acquire) &&
+        sock_.load(std::memory_order_acquire) >= 0 &&
         ipv4_addr_net_order != 0) {
         SendAnnouncement(kDefaultTtl);
     }
@@ -203,17 +206,18 @@ void Note4CliMdns::Stop() {
     if (!running_.exchange(false, std::memory_order_acq_rel)) {
         return;
     }
-    if (sock_ >= 0) {
+    if (sock_.load(std::memory_order_acquire) >= 0) {
         // Send goodbye packet (TTL=0) before closing.
         SendAnnouncement(0);
     }
-    for (int i = 0; i < 40 && task_running_.load(std::memory_order_acquire);
+    for (int i = 0; i < 60 && task_running_.load(std::memory_order_acquire);
          ++i) {
         vTaskDelay(pdMS_TO_TICKS(50));
     }
-    if (sock_ >= 0) {
-        close(sock_);
-        sock_ = -1;
+    std::lock_guard<std::mutex> tx_lock(tx_mutex_);
+    const int fd = sock_.exchange(-1, std::memory_order_acq_rel);
+    if (fd >= 0) {
+        close(fd);
     }
 }
 
@@ -328,19 +332,21 @@ std::vector<uint8_t> Note4CliMdns::BuildResponsePacket(uint32_t ttl_secs,
 }
 
 void Note4CliMdns::SendAnnouncement(uint32_t ttl_secs) {
-    if (sock_ < 0) {
-        return;
-    }
     const std::vector<uint8_t> pkt =
         BuildResponsePacket(ttl_secs, true, true, true, true);
     if (pkt.empty()) {
+        return;
+    }
+    std::lock_guard<std::mutex> tx_lock(tx_mutex_);
+    const int fd = sock_.load(std::memory_order_acquire);
+    if (fd < 0) {
         return;
     }
     struct sockaddr_in dst = {};
     dst.sin_family = AF_INET;
     dst.sin_port = htons(kMdnsPort);
     dst.sin_addr.s_addr = inet_addr(kMdnsGroup);
-    sendto(sock_, pkt.data(), pkt.size(), 0,
+    sendto(fd, pkt.data(), pkt.size(), 0,
            reinterpret_cast<struct sockaddr*>(&dst), sizeof(dst));
 }
 
@@ -399,13 +405,17 @@ void Note4CliMdns::HandlePacket(const uint8_t* pkt, size_t len) {
     if (want_ptr || want_srv || want_txt || want_a) {
         const std::vector<uint8_t> resp = BuildResponsePacket(
             kDefaultTtl, want_ptr, want_srv, want_txt, want_a);
-        if (!resp.empty() && sock_ >= 0) {
-            struct sockaddr_in dst = {};
-            dst.sin_family = AF_INET;
-            dst.sin_port = htons(kMdnsPort);
-            dst.sin_addr.s_addr = inet_addr(kMdnsGroup);
-            sendto(sock_, resp.data(), resp.size(), 0,
-                   reinterpret_cast<struct sockaddr*>(&dst), sizeof(dst));
+        if (!resp.empty()) {
+            std::lock_guard<std::mutex> tx_lock(tx_mutex_);
+            const int fd = sock_.load(std::memory_order_acquire);
+            if (fd >= 0) {
+                struct sockaddr_in dst = {};
+                dst.sin_family = AF_INET;
+                dst.sin_port = htons(kMdnsPort);
+                dst.sin_addr.s_addr = inet_addr(kMdnsGroup);
+                sendto(fd, resp.data(), resp.size(), 0,
+                       reinterpret_cast<struct sockaddr*>(&dst), sizeof(dst));
+            }
         }
     }
 }
@@ -421,7 +431,7 @@ void Note4CliMdns::RunLoop() {
     uint8_t rx_buf[512];
     int idle_ticks = 0;
     while (running_.load(std::memory_order_acquire)) {
-        const int s = sock_;
+        const int s = sock_.load(std::memory_order_acquire);
         if (s < 0) {
             break;
         }
@@ -439,7 +449,7 @@ void Note4CliMdns::RunLoop() {
                 continue;
             }
             // Periodically re-announce every ~45 seconds to keep caches warm.
-            if (++idle_ticks >= 90) {
+            if (++idle_ticks >= 45) {
                 idle_ticks = 0;
                 SendAnnouncement(kDefaultTtl);
             }

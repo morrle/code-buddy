@@ -573,10 +573,19 @@ void Note4DesktopPlugin::ApplyPushedData(
     uint32_t ttl_sec,
     bool reset_page) {
     std::lock_guard<std::mutex> lock(mutex_);
+    constexpr size_t kMaxPushedVars = 64;
     if (replace_vars) {
-        pushed_vars_ = vars;
+        pushed_vars_.clear();
+        for (const auto& kv : vars) {
+            if (pushed_vars_.size() >= kMaxPushedVars) break;
+            pushed_vars_[kv.first] = kv.second;
+        }
     } else {
         for (const auto& kv : vars) {
+            if (pushed_vars_.find(kv.first) == pushed_vars_.end() &&
+                pushed_vars_.size() >= kMaxPushedVars) {
+                continue;
+            }
             pushed_vars_[kv.first] = kv.second;
         }
     }

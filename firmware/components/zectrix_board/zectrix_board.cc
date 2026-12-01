@@ -8,6 +8,7 @@
 #include "es8311_audio_codec.h"
 #include "esp_adc/adc_cali_scheme.h"
 #include "esp_log.h"
+#include "esp_sleep.h"
 #include "esp_timer.h"
 #include "freertos/task.h"
 #include "rtc_pcf8563.h"
@@ -141,8 +142,15 @@ esp_err_t ZectrixBoard::InitPowerAndGpio() {
     inputs.mode = GPIO_MODE_INPUT;
     inputs.pull_up_en = GPIO_PULLUP_ENABLE;
     inputs.pull_down_en = GPIO_PULLDOWN_DISABLE;
-    inputs.intr_type = GPIO_INTR_NEGEDGE;
-    return gpio_config(&inputs);
+    inputs.intr_type = GPIO_INTR_LOW_LEVEL;
+    err = gpio_config(&inputs);
+    if (err != ESP_OK) {
+        return err;
+    }
+    for (const auto& def : kButtons) {
+        gpio_intr_disable(def.gpio);
+    }
+    return ESP_OK;
 }
 
 esp_err_t ZectrixBoard::InitI2c() {
@@ -205,8 +213,8 @@ esp_err_t ZectrixBoard::Init() {
         return ESP_ERR_NO_MEM;
     }
 
-    // Attach falling-edge GPIO interrupts so ButtonTask can sleep when idle
-    // instead of polling at 50 Hz continuously.
+    // Attach level-triggered GPIO interrupts + light-sleep GPIO wakeup so
+    // ButtonTask sleeps cleanly in light sleep and wakes in <1ms on any press.
     const esp_err_t isr_err = gpio_install_isr_service(0);
     if (isr_err == ESP_OK || isr_err == ESP_ERR_INVALID_STATE) {
         bool all_ok = true;
@@ -215,7 +223,10 @@ esp_err_t ZectrixBoard::Init() {
                                      this) != ESP_OK) {
                 all_ok = false;
             }
+            gpio_intr_disable(def.gpio);
+            gpio_wakeup_enable(def.gpio, GPIO_INTR_LOW_LEVEL);
         }
+        esp_sleep_enable_gpio_wakeup();
         button_isr_installed_ = all_ok;
     }
 
@@ -242,10 +253,15 @@ esp_err_t ZectrixBoard::Init() {
     return ESP_OK;
 }
 
-void IRAM_ATTR ZectrixBoard::ButtonIsrHandler(void* arg) {
+void ZectrixBoard::ButtonIsrHandler(void* arg) {
     auto* self = static_cast<ZectrixBoard*>(arg);
     if (self == nullptr || self->button_task_ == nullptr) {
         return;
+    }
+    // Disable level-triggered interrupts immediately until ButtonTask finishes
+    // handling the press and returns to idle sleep (prevents interrupt storms).
+    for (const auto& def : kButtons) {
+        gpio_intr_disable(def.gpio);
     }
     BaseType_t hp_woken = pdFALSE;
     vTaskNotifyGiveFromISR(self->button_task_, &hp_woken);
@@ -396,15 +412,54 @@ void ZectrixBoard::ButtonTask() {
         if (any_active || !button_isr_installed_) {
             vTaskDelay(kButtonPoll);
         } else {
-            // Sleep until any button falling-edge ISR fires (1s safety fallback).
-            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
+            bool pressed_now = false;
+            for (const auto& def : kButtons) {
+                if (gpio_get_level(def.gpio) == 0) {
+                    pressed_now = true;
+                    break;
+                }
+            }
+            if (pressed_now) {
+                vTaskDelay(kButtonPoll);
+                continue;
+            }
+            for (const auto& def : kButtons) {
+                gpio_intr_enable(def.gpio);
+            }
+            // Sleep until any button low-level ISR/light-sleep wakeup fires (10s fallback).
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10000));
+            for (const auto& def : kButtons) {
+                gpio_intr_disable(def.gpio);
+            }
         }
     }
 }
 
 bool ZectrixBoard::WaitButton(ZectrixButtonEvent* event, TickType_t timeout) {
-    return event != nullptr && button_queue_ != nullptr &&
-           xQueueReceive(button_queue_, event, timeout) == pdTRUE;
+    if (event == nullptr || button_queue_ == nullptr) {
+        return false;
+    }
+    if (xQueueReceive(button_queue_, event, timeout) != pdTRUE) {
+        return false;
+    }
+    if (event->button == ZectrixButton::kWakeup) {
+        return false;
+    }
+    return true;
+}
+
+void ZectrixBoard::WakeWait() {
+    if (button_queue_ == nullptr) {
+        return;
+    }
+    const ZectrixButtonEvent wake = {ZectrixButton::kWakeup,
+                                     ZectrixButtonAction::kClick};
+    xQueueSend(button_queue_, &wake, 0);
+}
+
+bool ZectrixBoard::IsUsbPowerPresent() const {
+    return (gpio_get_level(CHARGE_DETECT_GPIO) == CHARGE_DETECT_CHARGING_LEVEL) ||
+           (gpio_get_level(CHARGE_FULL_GPIO) == 1);
 }
 
 AudioCodec* ZectrixBoard::PrepareAudio() {

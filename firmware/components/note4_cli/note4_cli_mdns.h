@@ -39,10 +39,11 @@ private:
                                              bool include_a) const;
 
     mutable std::mutex mutex_;
+    mutable std::mutex tx_mutex_;
     std::atomic<bool> running_{false};
     std::atomic<bool> task_running_{false};
     TaskHandle_t task_ = nullptr;
-    int sock_ = -1;
+    std::atomic<int> sock_{-1};
 
     std::string instance_name_;  // e.g. "code-buddy-A1B2"
     std::string host_label_;     // e.g. "code-buddy-a1b2"

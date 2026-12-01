@@ -115,7 +115,8 @@ bool JsonHasNonNull(const cJSON* obj, const char* key) {
 uint64_t JsonU64(const cJSON* obj, const char* key, uint64_t fallback = 0) {
     if (obj == nullptr || !cJSON_IsObject(obj)) return fallback;
     const cJSON* item = cJSON_GetObjectItemCaseSensitive(obj, key);
-    if (cJSON_IsNumber(item) && item->valuedouble >= 0) {
+    if (cJSON_IsNumber(item) && std::isfinite(item->valuedouble) &&
+        item->valuedouble >= 0.0 && item->valuedouble <= 1e18) {
         return static_cast<uint64_t>(item->valuedouble);
     }
     return fallback;
@@ -518,7 +519,7 @@ cJSON* Note4CliRpc::BuildDeviceInfoJson() const {
         snap.app_name.empty() ? "Zectrix NOTE4 Dashboard" : snap.app_name.c_str());
     cJSON_AddStringToObject(
         fw, "version",
-        snap.firmware_version.empty() ? "v0.5.0" : snap.firmware_version.c_str());
+        snap.firmware_version.empty() ? "v0.5.1" : snap.firmware_version.c_str());
     cJSON_AddStringToObject(
         fw, "idf_version",
         snap.idf_version.empty() ? esp_get_idf_version() : snap.idf_version.c_str());
@@ -985,18 +986,25 @@ bool Note4CliRpc::DispatchMethod(const std::string& method,
             return false;
         }
 
+        constexpr size_t kMaxVars = 64;
+        constexpr size_t kMaxVarValueLen = 512;
+        constexpr size_t kMaxItemFields = 24;
+        constexpr size_t kMaxFieldValueLen = 256;
+
         std::map<std::string, std::string> vars;
         const cJSON* vars_obj =
             params != nullptr ? cJSON_GetObjectItem(params, "vars") : nullptr;
         if (cJSON_IsObject(vars_obj)) {
-            for (const cJSON* kv = vars_obj->child; kv != nullptr;
-                 kv = kv->next) {
+            for (const cJSON* kv = vars_obj->child;
+                 kv != nullptr && vars.size() < kMaxVars; kv = kv->next) {
                 if (kv->string == nullptr) continue;
                 if (cJSON_IsString(kv) && kv->valuestring != nullptr) {
-                    vars[kv->string] = kv->valuestring;
+                    const size_t vlen =
+                        strnlen(kv->valuestring, kMaxVarValueLen);
+                    vars[kv->string].assign(kv->valuestring, vlen);
                 } else if (cJSON_IsBool(kv)) {
                     vars[kv->string] = cJSON_IsTrue(kv) ? "1" : "0";
-                } else if (cJSON_IsNumber(kv)) {
+                } else if (cJSON_IsNumber(kv) && std::isfinite(kv->valuedouble)) {
                     char num_buf[32] = {};
                     std::snprintf(num_buf, sizeof(num_buf), "%g",
                                   kv->valuedouble);
@@ -1020,10 +1028,10 @@ bool Note4CliRpc::DispatchMethod(const std::string& method,
                      kv = kv->next) {
                     if (kv->string == nullptr) continue;
                     if (std::strcmp(kv->string, "elapsed_sec") == 0 &&
-                        cJSON_IsNumber(kv)) {
-                        pi.elapsed_sec = kv->valuedouble > 0
-                                             ? static_cast<uint32_t>(kv->valuedouble)
-                                             : 0;
+                        cJSON_IsNumber(kv) && std::isfinite(kv->valuedouble)) {
+                        const double clamped =
+                            std::clamp(kv->valuedouble, 0.0, 4294967295.0);
+                        pi.elapsed_sec = static_cast<uint32_t>(clamped);
                         pi.has_elapsed = true;
                         continue;
                     }
@@ -1033,11 +1041,17 @@ bool Note4CliRpc::DispatchMethod(const std::string& method,
                         pi.fields["ticking"] = pi.ticking ? "1" : "0";
                         continue;
                     }
+                    if (pi.fields.size() >= kMaxItemFields) {
+                        continue;
+                    }
                     if (cJSON_IsString(kv) && kv->valuestring != nullptr) {
-                        pi.fields[kv->string] = kv->valuestring;
+                        const size_t flen =
+                            strnlen(kv->valuestring, kMaxFieldValueLen);
+                        pi.fields[kv->string].assign(kv->valuestring, flen);
                     } else if (cJSON_IsBool(kv)) {
                         pi.fields[kv->string] = cJSON_IsTrue(kv) ? "1" : "0";
-                    } else if (cJSON_IsNumber(kv)) {
+                    } else if (cJSON_IsNumber(kv) &&
+                               std::isfinite(kv->valuedouble)) {
                         char num_buf[32] = {};
                         std::snprintf(num_buf, sizeof(num_buf), "%g",
                                       kv->valuedouble);
@@ -1380,8 +1394,10 @@ bool Note4CliRpc::DispatchMethod(const std::string& method,
                 host_.on_wifi_cleared();
             }
             if (host_.wifi_manager != nullptr) {
-                xTaskCreate(DeferredWifiDisconnectTask, "wifi_disc", 4096,
-                            host_.wifi_manager, 4, nullptr);
+                if (xTaskCreate(DeferredWifiDisconnectTask, "wifi_disc", 4096,
+                                host_.wifi_manager, 4, nullptr) != pdPASS) {
+                    host_.wifi_manager->Disconnect();
+                }
             }
         } else {
             const esp_err_t save_err = host_.save_and_apply_config(cfg);

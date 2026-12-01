@@ -137,6 +137,17 @@ void Note4CliLogHub::RemoveSink(uint32_t sink_id) {
                  sinks_.end());
 }
 
+void Note4CliLogHub::SetLiveSubscriberDelta(int delta) {
+    int cur = live_subscribers_.load(std::memory_order_acquire);
+    while (true) {
+        const int next = std::max(0, cur + delta);
+        if (live_subscribers_.compare_exchange_weak(
+                cur, next, std::memory_order_acq_rel)) {
+            break;
+        }
+    }
+}
+
 int Note4CliLogHub::VprintfHook(const char* fmt, va_list args) {
     Note4CliLogHub* hub = g_active_log_hub.load(std::memory_order_acquire);
     if (hub == nullptr) {
@@ -168,14 +179,15 @@ int Note4CliLogHub::HandleVprintf(const char* fmt, va_list args) {
     }
 
     // 1. Write to console atomically so USB @CB1: RPC responses never interleave.
-    //    Skip USB TX completely when USB host is disconnected so battery operation
-    //    never stalls 20ms per log line once the 4KB TX buffer fills up.
+    //    Use non-blocking (0 tick) write so logging NEVER stalls Wi-Fi/BLE/HTTP
+    //    or triggers a mutex pileup when USB is plugged into a PC for power
+    //    without an open serial monitor draining the 4KB USB TX FIFO.
     {
         std::lock_guard<std::mutex> lock(console_mutex_);
         g_in_vprintf_task.store(cur_task, std::memory_order_release);
         if (usb_serial_jtag_is_driver_installed()) {
             if (usb_serial_jtag_is_connected()) {
-                usb_serial_jtag_write_bytes(buf, actual_len, pdMS_TO_TICKS(20));
+                usb_serial_jtag_write_bytes(buf, actual_len, 0);
             }
         } else if (orig_vprintf_ != nullptr) {
             orig_vprintf_(fmt, args);
@@ -198,18 +210,22 @@ int Note4CliLogHub::HandleVprintf(const char* fmt, va_list args) {
 }
 
 void Note4CliLogHub::PushLine(const std::string& line) {
+    const bool has_listeners =
+        live_subscribers_.load(std::memory_order_acquire) > 0;
     {
         std::lock_guard<std::mutex> lock(ring_mutex_);
         ring_.push_back(line);
         while (ring_.size() > kMaxRingLines) {
             ring_.pop_front();
         }
-        if (pending_.size() >= kMaxPendingQueue) {
-            pending_.pop_front();
+        if (has_listeners) {
+            if (pending_.size() >= kMaxPendingQueue) {
+                pending_.pop_front();
+            }
+            pending_.push_back(line);
         }
-        pending_.push_back(line);
     }
-    if (notify_sem_ != nullptr) {
+    if (has_listeners && notify_sem_ != nullptr) {
         xSemaphoreGive(notify_sem_);
     }
 }
@@ -224,7 +240,7 @@ void Note4CliLogHub::DispatchTaskEntry(void* arg) {
 
 void Note4CliLogHub::DispatchLoop() {
     while (running_.load(std::memory_order_acquire)) {
-        xSemaphoreTake(notify_sem_, pdMS_TO_TICKS(2000));
+        xSemaphoreTake(notify_sem_, portMAX_DELAY);
         while (running_.load(std::memory_order_acquire)) {
             std::string line;
             {

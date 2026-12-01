@@ -3,11 +3,13 @@
 #include <cstring>
 #include <string>
 
+#include "driver/gpio.h"
 #include "driver/usb_serial_jtag.h"
 #include "driver/usb_serial_jtag_vfs.h"
 #include "esp_log.h"
 #include "note4_cli_log_hub.h"
 #include "note4_cli_rpc.h"
+#include "zectrix_board_config.h"
 
 namespace {
 
@@ -44,6 +46,12 @@ esp_err_t Note4CliUsb::Start() {
 
     running_.store(true, std::memory_order_release);
     task_running_.store(true, std::memory_order_release);
+#if CONFIG_PM_ENABLE
+    if (pm_no_ls_lock_ == nullptr) {
+        esp_pm_lock_create(ESP_PM_NO_LIGHT_SLEEP, 0, "note4_usb",
+                           &pm_no_ls_lock_);
+    }
+#endif
     if (xTaskCreate(RxTaskEntry, "note4_cli_usb", 12288, this, 4, &task_) !=
         pdPASS) {
         running_.store(false, std::memory_order_release);
@@ -55,6 +63,25 @@ esp_err_t Note4CliUsb::Start() {
     return ESP_OK;
 }
 
+void Note4CliUsb::UpdateLightSleepLock(bool keep_awake) {
+#if CONFIG_PM_ENABLE
+    if (pm_no_ls_lock_ == nullptr) {
+        return;
+    }
+    if (keep_awake && !pm_lock_held_) {
+        if (esp_pm_lock_acquire(pm_no_ls_lock_) == ESP_OK) {
+            pm_lock_held_ = true;
+        }
+    } else if (!keep_awake && pm_lock_held_) {
+        if (esp_pm_lock_release(pm_no_ls_lock_) == ESP_OK) {
+            pm_lock_held_ = false;
+        }
+    }
+#else
+    (void)keep_awake;
+#endif
+}
+
 void Note4CliUsb::Stop() {
     if (!running_.exchange(false, std::memory_order_acq_rel)) {
         return;
@@ -63,11 +90,19 @@ void Note4CliUsb::Stop() {
          ++i) {
         vTaskDelay(pdMS_TO_TICKS(20));
     }
+    UpdateLightSleepLock(false);
+#if CONFIG_PM_ENABLE
+    if (pm_no_ls_lock_ != nullptr) {
+        esp_pm_lock_delete(pm_no_ls_lock_);
+        pm_no_ls_lock_ = nullptr;
+    }
+#endif
 }
 
 void Note4CliUsb::RxTaskEntry(void* arg) {
     auto* self = static_cast<Note4CliUsb*>(arg);
     self->RxLoop();
+    self->UpdateLightSleepLock(false);
     self->task_ = nullptr;
     self->task_running_.store(false, std::memory_order_release);
     vTaskDelete(nullptr);
@@ -78,14 +113,28 @@ void Note4CliUsb::RxLoop() {
     std::string line_buf;
     line_buf.reserve(512);
     bool dropping_oversize = false;
+    int unplugged_streak = 0;
 
     while (running_.load(std::memory_order_acquire)) {
-        if (!usb_serial_jtag_is_connected()) {
+        const bool usb_connected = usb_serial_jtag_is_connected();
+        const bool usb_power =
+            (gpio_get_level(CHARGE_DETECT_GPIO) == CHARGE_DETECT_CHARGING_LEVEL) ||
+            (gpio_get_level(CHARGE_FULL_GPIO) == 1);
+        if (usb_connected || usb_power) {
+            unplugged_streak = 0;
+            UpdateLightSleepLock(true);
+        } else if (++unplugged_streak >= 3) {
+            // Release light-sleep veto once cleanly on battery so ESP32-S3
+            // can enter tickless light sleep for multi-day standby.
+            UpdateLightSleepLock(false);
+        }
+
+        if (!usb_connected) {
             if (!line_buf.empty() || dropping_oversize) {
                 line_buf.clear();
                 dropping_oversize = false;
             }
-            vTaskDelay(pdMS_TO_TICKS(250));
+            vTaskDelay(pdMS_TO_TICKS(usb_power ? 300 : 1000));
             continue;
         }
         const int n =

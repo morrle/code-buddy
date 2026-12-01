@@ -124,6 +124,7 @@ bool SpeakHour(ZectrixBoard& board, int hour_24, bool use_24h, uint8_t volume) {
     AudioCodec* codec = board.PrepareAudio();
     if (codec == nullptr || !codec->valid()) {
         ESP_LOGW(kTag, "ES8311 audio codec unavailable for hourly chime");
+        board.ShutdownAudio();
         return false;
     }
 
@@ -137,11 +138,11 @@ bool SpeakHour(ZectrixBoard& board, int hour_24, bool use_24h, uint8_t volume) {
     PlaySoftChimeTone(codec, 1046.5f, 220);
     StreamAdpcmClipUpsampled2x(codec, note4_voice::kHourlyClips[clip_idx]);
 
-    // Brief silence tail to let DMA flush cleanly before turning off speaker PA.
+    // Brief silence tail to let DMA flush cleanly before shutting down codec & I2S.
     std::vector<int16_t> silence(kChunkSamples, 0);
     codec->OutputData(silence);
     vTaskDelay(pdMS_TO_TICKS(60));
-    codec->EnableOutput(false);
+    board.ShutdownAudio();
     return true;
 }
 
@@ -151,6 +152,7 @@ bool PlayBeep(ZectrixBoard& board, uint8_t volume) {
     }
     AudioCodec* codec = board.PrepareAudio();
     if (codec == nullptr || !codec->valid()) {
+        board.ShutdownAudio();
         return false;
     }
     codec->SetOutputVolume(std::min<int>(volume, 100));
@@ -160,7 +162,7 @@ bool PlayBeep(ZectrixBoard& board, uint8_t volume) {
     std::vector<int16_t> silence(kChunkSamples, 0);
     codec->OutputData(silence);
     vTaskDelay(pdMS_TO_TICKS(40));
-    codec->EnableOutput(false);
+    board.ShutdownAudio();
     return true;
 }
 

@@ -42,14 +42,14 @@
 namespace {
 
 constexpr char kTag[] = "note4_app";
-constexpr char kFirmwareVersion[] = "v0.5.0";
-constexpr TickType_t kNormalPollTicks = pdMS_TO_TICKS(500);
-constexpr TickType_t kMinusOnePollTicks = pdMS_TO_TICKS(200);
-constexpr int64_t kMinusOneMonitorIntervalUs = 5LL * 1000000LL;  // 5 seconds
-constexpr int64_t kStreamMinRefreshIntervalUs = 500000LL;        // 500ms coalescing
-constexpr int64_t kBatteryGuardIntervalUs = 60LL * 1000000LL;    // 60 seconds
+constexpr char kFirmwareVersion[] = "v0.5.1";
+constexpr int64_t kMinusOneMonitorIntervalUs = 5LL * 1000000LL;      // 5 seconds
+constexpr int64_t kStreamMinRefreshIntervalUs = 500000LL;            // 500ms coalescing
+constexpr int64_t kPluginPushMinRefreshIntervalUs = 800000LL;        // 800ms coalescing
+constexpr int64_t kBatteryGuardIntervalUs = 60LL * 1000000LL;        // 60 seconds
 constexpr uint16_t kLowBatteryShutdownMv = 3300;
 constexpr int kLowBatteryConfirmSamples = 3;
+constexpr int64_t kWifiReconnectBackoffSec[] = {10, 30, 60, 120, 300};
 
 Note4TextStream& GlobalTextStream() {
     static Note4TextStream stream;
@@ -123,14 +123,17 @@ public:
             status_bar_dirty_.store(true, std::memory_order_release);
             wifi_connected_ip_.store(ipv4_addr, std::memory_order_release);
             wifi_connected_event_.store(true, std::memory_order_release);
+            board_.WakeWait();
         });
         wifi_.SetDisconnectCallback([this]() {
             bg_sync_paused_.store(true, std::memory_order_release);
             wifi_dropped_event_.store(true, std::memory_order_release);
             wifi_stopped_event_.store(true, std::memory_order_release);
+            board_.WakeWait();
         });
         wifi_.SetStopCallback([this]() {
             wifi_stopped_event_.store(true, std::memory_order_release);
+            board_.WakeWait();
         });
 
         ApplyRuntimeConfig();
@@ -169,6 +172,7 @@ public:
         plug_mgr.UpdateHostContext(BuildHostContext());
         plug_mgr.SetOnChangedCallback([this]() {
             plugins_changed_event_.store(true, std::memory_order_release);
+            board_.WakeWait();
         });
         err = plug_mgr.Init();
         if (err != ESP_OK) {
@@ -210,7 +214,10 @@ public:
         int64_t last_switch_us = last_sync_us;
         int64_t last_minus_one_refresh_us = last_sync_us;
         int64_t last_plugin_tick_us = last_sync_us;
+        int64_t last_plugin_push_render_us = 0;
         int64_t last_battery_guard_us = last_sync_us;
+        int64_t next_wifi_reconnect_us = 0;
+        size_t wifi_reconnect_attempts = 0;
         int low_battery_hits = 0;
         uint32_t last_stream_rev = GlobalTextStream().Revision();
         bool last_cli_connected = GlobalTextStream().IsCliConnected();
@@ -243,6 +250,9 @@ public:
                 if (cli_server_ != nullptr && wifi_.IsConnected() && ip != 0) {
                     cli_server_->OnWifiConnected(ip);
                 }
+                next_wifi_reconnect_us = 0;
+                wifi_reconnect_attempts = 0;
+                bg_sync_paused_.store(false, std::memory_order_release);
             }
             if (wifi_stopped_event_.exchange(false, std::memory_order_acq_rel)) {
                 if (cli_server_ != nullptr && !wifi_.IsConnected()) {
@@ -257,16 +267,35 @@ public:
                 last_plugin_tick_us = esp_timer_get_time();
             }
 
-            // Immediate partial refresh when CLI pushes live data to the currently visible desktop.
-            if (plugin_data_dirty_.exchange(false, std::memory_order_acq_rel)) {
-                const size_t updated_slot =
-                    plugin_data_slot_.load(std::memory_order_acquire);
-                if (!page_manager_.IsShowingMinusOne() &&
-                    page_manager_.ActiveIndex() == updated_slot) {
-                    RefreshLocalTime();
-                    RenderActiveScreen(false);
-                    last_rendered_min = GetLocalTimeSnapshot().first.tm_min;
-                    last_plugin_tick_us = esp_timer_get_time();
+            // Coalesced partial refresh when CLI pushes live data to the currently visible desktop.
+            {
+                const uint32_t dirty_mask =
+                    plugin_data_dirty_mask_.load(std::memory_order_acquire);
+                if (dirty_mask != 0) {
+                    const size_t active_idx = page_manager_.ActiveIndex();
+                    const uint32_t active_bit =
+                        (!page_manager_.IsShowingMinusOne() && active_idx < 32)
+                            ? (1U << active_idx)
+                            : 0U;
+                    // Clear bits for non-active slots immediately.
+                    if ((dirty_mask & ~active_bit) != 0) {
+                        plugin_data_dirty_mask_.fetch_and(
+                            active_bit, std::memory_order_acq_rel);
+                    }
+                    if (active_bit != 0 && (dirty_mask & active_bit) != 0) {
+                        const int64_t t_now = esp_timer_get_time();
+                        if (last_plugin_push_render_us == 0 ||
+                            (t_now - last_plugin_push_render_us) >=
+                                kPluginPushMinRefreshIntervalUs) {
+                            plugin_data_dirty_mask_.fetch_and(
+                                ~active_bit, std::memory_order_acq_rel);
+                            RefreshLocalTime();
+                            RenderActiveScreen(false);
+                            last_rendered_min = GetLocalTimeSnapshot().first.tm_min;
+                            last_plugin_tick_us = esp_timer_get_time();
+                            last_plugin_push_render_us = last_plugin_tick_us;
+                        }
+                    }
                 }
             }
 
@@ -283,12 +312,34 @@ public:
                 }
             }
 
-            // Reflect unexpected Wi-Fi drop in top status bar immediately.
+            // Reflect unexpected Wi-Fi drop immediately, power down unassociated RF,
+            // and arm exponential-backoff auto-reconnect when in always-on / standby-net mode.
             if (wifi_dropped_event_.exchange(false, std::memory_order_acq_rel)) {
+                wifi_.Disconnect();
                 wifi_icon_.store(WifiIconState::kOff, std::memory_order_release);
                 net_alert_.store("网络断开", std::memory_order_release);
                 page_manager_.RefreshStatusBarPartial(BuildStatusBarState());
-                ESP_LOGW(kTag, "Wi-Fi dropped: paused background periodic sync");
+                const Note4Config drop_cfg = GetConfigCopy();
+                if (drop_cfg.wifi_ssid[0] != '\0' &&
+                    drop_cfg.wifi_mode != Note4WifiMode::kOffline &&
+                    (drop_cfg.wifi_mode == Note4WifiMode::kAlwaysOn ||
+                     drop_cfg.standby_network)) {
+                    const size_t backoff_idx = std::min(
+                        wifi_reconnect_attempts,
+                        sizeof(kWifiReconnectBackoffSec) /
+                                sizeof(kWifiReconnectBackoffSec[0]) -
+                            1);
+                    next_wifi_reconnect_us =
+                        esp_timer_get_time() +
+                        kWifiReconnectBackoffSec[backoff_idx] * 1000000LL;
+                    ESP_LOGW(kTag,
+                             "Wi-Fi dropped in always-on mode: RF stopped, auto-reconnect in %llds",
+                             static_cast<long long>(
+                                 kWifiReconnectBackoffSec[backoff_idx]));
+                } else {
+                    next_wifi_reconnect_us = 0;
+                    ESP_LOGW(kTag, "Wi-Fi dropped: RF stopped & periodic sync paused");
+                }
             }
 
             // Reflect CLI / BLE / Wi-Fi status bar updates immediately.
@@ -300,9 +351,15 @@ public:
                 page_manager_.RefreshStatusBarPartial(BuildStatusBarState());
             }
 
-            const TickType_t poll_ticks =
-                page_manager_.IsShowingMinusOne() ? kMinusOnePollTicks
-                                                  : kNormalPollTicks;
+            // Compute event-driven sleep duration so Desktop 1 sleeps cleanly up to
+            // the next minute rollover (allowing deep automatic light sleep on battery),
+            // while async CLI/Wi-Fi/BLE events wake WaitButton() in <1ms via WakeWait().
+            const int64_t wait_now_us = esp_timer_get_time();
+            const Note4Config wait_cfg = GetConfigCopy();
+            const TickType_t poll_ticks = ComputeIdleWaitTicks(
+                wait_now_us, wait_cfg, last_minus_one_refresh_us,
+                last_plugin_tick_us, last_plugin_push_render_us, last_sync_us,
+                last_switch_us, last_battery_guard_us, next_wifi_reconnect_us);
             ZectrixButtonEvent event;
             const bool has_btn = board_.WaitButton(&event, poll_ticks);
 
@@ -458,6 +515,48 @@ public:
                 }
             }
 
+            // Automatic Wi-Fi reconnect with exponential backoff for always-on /
+            // standby-network mode (keeps long-running Desktop 2 alive across AP hiccups).
+            if (next_wifi_reconnect_us > 0 && now_us >= next_wifi_reconnect_us) {
+                if (cfg.wifi_ssid[0] != '\0' &&
+                    cfg.wifi_mode != Note4WifiMode::kOffline &&
+                    (cfg.wifi_mode == Note4WifiMode::kAlwaysOn ||
+                     cfg.standby_network) &&
+                    !wifi_.IsConnected()) {
+                    ESP_LOGI(kTag, "attempting automatic Wi-Fi reconnect (#%u)...",
+                             static_cast<unsigned>(wifi_reconnect_attempts + 1));
+                    const Note4WifiConnectResult rc =
+                        wifi_.Connect(cfg.wifi_ssid, cfg.wifi_password, 10000);
+                    if (rc == Note4WifiConnectResult::kConnected) {
+                        next_wifi_reconnect_us = 0;
+                        wifi_reconnect_attempts = 0;
+                        bg_sync_paused_.store(false, std::memory_order_release);
+                        wifi_icon_.store(wifi_.GetIconState(),
+                                         std::memory_order_release);
+                        net_alert_.store(nullptr, std::memory_order_release);
+                        status_bar_dirty_.store(true, std::memory_order_release);
+                        ESP_LOGI(kTag, "automatic Wi-Fi reconnect succeeded");
+                    } else {
+                        ++wifi_reconnect_attempts;
+                        const size_t backoff_idx = std::min(
+                            wifi_reconnect_attempts,
+                            sizeof(kWifiReconnectBackoffSec) /
+                                    sizeof(kWifiReconnectBackoffSec[0]) -
+                                1);
+                        next_wifi_reconnect_us =
+                            esp_timer_get_time() +
+                            kWifiReconnectBackoffSec[backoff_idx] * 1000000LL;
+                        ESP_LOGW(kTag,
+                                 "Wi-Fi reconnect failed; next retry in %llds",
+                                 static_cast<long long>(
+                                     kWifiReconnectBackoffSec[backoff_idx]));
+                    }
+                } else {
+                    next_wifi_reconnect_us = 0;
+                    wifi_reconnect_attempts = 0;
+                }
+            }
+
             // Scheduled periodic network sync (skipped when Wi-Fi unconfigured,
             // offline mode, or disconnected).
             const int64_t sync_interval_us =
@@ -537,15 +636,107 @@ private:
         esp_pm_config_t pm_cfg = {};
         pm_cfg.max_freq_mhz = CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ;
         pm_cfg.min_freq_mhz = 40;
+#if CONFIG_FREERTOS_USE_TICKLESS_IDLE
+        pm_cfg.light_sleep_enable = true;
+#else
         pm_cfg.light_sleep_enable = false;
+#endif
         const esp_err_t err = esp_pm_configure(&pm_cfg);
         if (err != ESP_OK) {
             ESP_LOGW(kTag, "esp_pm_configure failed: %s", esp_err_to_name(err));
         } else {
-            ESP_LOGI(kTag, "DFS power management enabled (%d -> 40 MHz)",
-                     CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ);
+            ESP_LOGI(kTag, "PM enabled (%d -> 40 MHz, light_sleep=%d)",
+                     CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ,
+                     pm_cfg.light_sleep_enable ? 1 : 0);
         }
 #endif
+    }
+
+    TickType_t ComputeIdleWaitTicks(int64_t now_us, const Note4Config& cfg,
+                                    int64_t last_minus_one_refresh_us,
+                                    int64_t last_plugin_tick_us,
+                                    int64_t last_plugin_push_render_us,
+                                    int64_t last_sync_us,
+                                    int64_t last_switch_us,
+                                    int64_t last_battery_guard_us,
+                                    int64_t next_wifi_reconnect_us) {
+        int64_t wait_us = 60LL * 1000000LL;
+        auto clamp_until = [&](int64_t target_us) {
+            const int64_t rem = target_us - now_us;
+            if (rem <= 0) {
+                wait_us = 0;
+            } else if (rem < wait_us) {
+                wait_us = rem;
+            }
+        };
+
+        if (pending_power_action_.load(std::memory_order_acquire) != 0) {
+            clamp_until(power_action_at_us_.load(std::memory_order_acquire));
+        }
+        if (wifi_connected_event_.load(std::memory_order_acquire) ||
+            wifi_stopped_event_.load(std::memory_order_acquire) ||
+            wifi_dropped_event_.load(std::memory_order_acquire) ||
+            plugins_changed_event_.load(std::memory_order_acquire) ||
+            full_render_requested_.load(std::memory_order_acquire) ||
+            status_bar_dirty_.load(std::memory_order_acquire)) {
+            wait_us = 0;
+        }
+
+        if (page_manager_.IsShowingMinusOne()) {
+            if (GlobalTextStream().HasActiveStream()) {
+                wait_us = std::min<int64_t>(wait_us, 200000LL);
+            } else {
+                clamp_until(last_minus_one_refresh_us + kMinusOneMonitorIntervalUs);
+            }
+        } else {
+            const size_t active_idx = page_manager_.ActiveIndex();
+            if (active_idx < 32 &&
+                (plugin_data_dirty_mask_.load(std::memory_order_acquire) &
+                 (1U << active_idx)) != 0) {
+                clamp_until(last_plugin_push_render_us +
+                            kPluginPushMinRefreshIntervalUs);
+            }
+            Note4Page* active = page_manager_.ActivePage();
+            int64_t tick_iv_us = 0;
+            if (active != nullptr &&
+                active->NeedsPeriodicPartialRefresh(now_us, &tick_iv_us)) {
+                clamp_until(last_plugin_tick_us + tick_iv_us);
+            }
+            if (cfg.switch_interval_min > 0) {
+                const int64_t sw_us =
+                    static_cast<int64_t>(cfg.switch_interval_min) * 60LL *
+                    1000000LL;
+                clamp_until(last_switch_us + sw_us);
+            }
+        }
+
+        if (cfg.wifi_ssid[0] != '\0' &&
+            cfg.wifi_mode != Note4WifiMode::kOffline &&
+            !bg_sync_paused_.load(std::memory_order_acquire)) {
+            const int64_t sync_iv_us =
+                static_cast<int64_t>(
+                    std::max<uint16_t>(5, cfg.refresh_interval_min)) *
+                60LL * 1000000LL;
+            clamp_until(last_sync_us + sync_iv_us);
+        }
+
+        if (next_wifi_reconnect_us > 0) {
+            clamp_until(next_wifi_reconnect_us);
+        }
+
+        clamp_until(last_battery_guard_us + kBatteryGuardIntervalUs);
+
+        // Align wakeup cleanly to the next minute rollover (:00) when clock is valid.
+        std::tm cur_tm = {};
+        if (note4_time::GetLocalTime(&cur_tm)) {
+            const int sec_left = std::clamp(60 - cur_tm.tm_sec, 1, 60);
+            const int64_t min_rollover_us =
+                static_cast<int64_t>(sec_left) * 1000000LL + 150000LL;
+            wait_us = std::min(wait_us, min_rollover_us);
+        }
+
+        const int64_t wait_ms = std::clamp<int64_t>(wait_us / 1000LL, 50LL, 60000LL);
+        return pdMS_TO_TICKS(static_cast<uint32_t>(wait_ms));
     }
 
     std::pair<std::tm, bool> GetLocalTimeSnapshot() const {
@@ -634,6 +825,7 @@ private:
                     wifi_connected_event_.store(true, std::memory_order_release);
                 }
             }
+            board_.WakeWait();
         };
 
         cb.on_wifi_cleared = [this]() {
@@ -648,6 +840,7 @@ private:
             wifi_icon_.store(WifiIconState::kOff, std::memory_order_release);
             net_alert_.store(nullptr, std::memory_order_release);
             status_bar_dirty_.store(true, std::memory_order_release);
+            board_.WakeWait();
         };
 
         cb.run_network_refresh =
@@ -662,6 +855,7 @@ private:
                 esp_timer_get_time() + static_cast<int64_t>(delay_ms) * 1000LL,
                 std::memory_order_release);
             pending_power_action_.store(1, std::memory_order_release);
+            board_.WakeWait();
         };
 
         cb.request_shutdown = [this](uint32_t delay_ms) {
@@ -669,20 +863,26 @@ private:
                 esp_timer_get_time() + static_cast<int64_t>(delay_ms) * 1000LL,
                 std::memory_order_release);
             pending_power_action_.store(2, std::memory_order_release);
+            board_.WakeWait();
         };
 
         cb.on_ble_state_changed = [this](BleIconState state) {
             ble_icon_.store(state, std::memory_order_release);
             status_bar_dirty_.store(true, std::memory_order_release);
+            board_.WakeWait();
         };
 
         cb.on_cli_session_changed = [this]() {
             status_bar_dirty_.store(true, std::memory_order_release);
+            board_.WakeWait();
         };
 
         cb.on_plugin_data_updated = [this](size_t slot_index) {
-            plugin_data_slot_.store(slot_index, std::memory_order_release);
-            plugin_data_dirty_.store(true, std::memory_order_release);
+            if (slot_index < 32) {
+                plugin_data_dirty_mask_.fetch_or(
+                    1U << slot_index, std::memory_order_acq_rel);
+                board_.WakeWait();
+            }
         };
 
         cli_server_ = std::make_unique<Note4CliServer>(std::move(cb));
@@ -804,6 +1004,7 @@ private:
             // Drain any stale semaphore token, request full render on app_main, wait up to 4s.
             xSemaphoreTake(render_done_sem_, 0);
             full_render_requested_.store(true, std::memory_order_release);
+            board_.WakeWait();
             out.screen_refreshed =
                 (xSemaphoreTake(render_done_sem_, pdMS_TO_TICKS(4000)) == pdTRUE);
         }
@@ -866,13 +1067,15 @@ private:
         page_manager_.SetActiveIndex(0);
     }
 
-    Note4PluginHostContext BuildHostContext() {
+    Note4PluginHostContext BuildHostContext(
+        const ZectrixPowerSnapshot* pre_sampled_power = nullptr) {
         Note4PluginHostContext ctx;
         const auto [tm_copy, valid] = GetLocalTimeSnapshot();
         ctx.local_tm = tm_copy;
         ctx.time_valid = valid;
         ctx.config = GetConfigCopy();
-        ctx.power = board_.ReadPowerSnapshot();
+        ctx.power = pre_sampled_power != nullptr ? *pre_sampled_power
+                                                 : board_.ReadPowerSnapshot();
         return ctx;
     }
 
@@ -960,8 +1163,11 @@ private:
         }
     }
 
-    StatusBarState BuildStatusBarState() {
-        const ZectrixPowerSnapshot power = board_.ReadPowerSnapshot();
+    StatusBarState BuildStatusBarState(
+        const ZectrixPowerSnapshot* pre_sampled_power = nullptr) {
+        const ZectrixPowerSnapshot power =
+            pre_sampled_power != nullptr ? *pre_sampled_power
+                                         : board_.ReadPowerSnapshot();
         StatusBarState status;
         status.wifi = wifi_icon_.load(std::memory_order_acquire);
         status.ble = ble_icon_.load(std::memory_order_acquire);
@@ -973,12 +1179,13 @@ private:
     }
 
     void RenderActiveScreen(bool full_refresh) {
+        const ZectrixPowerSnapshot power = board_.ReadPowerSnapshot();
         if (!page_manager_.IsShowingMinusOne()) {
-            GlobalPluginManager().UpdateHostContext(BuildHostContext());
+            GlobalPluginManager().UpdateHostContext(BuildHostContext(&power));
         }
 
         page_manager_.SetGlobalBold(GetConfigCopy().global_bold);
-        const StatusBarState status = BuildStatusBarState();
+        const StatusBarState status = BuildStatusBarState(&power);
         const esp_err_t err =
             full_refresh ? page_manager_.RenderFull(status)
                          : page_manager_.RenderPartial(status);
@@ -1134,8 +1341,7 @@ private:
     std::atomic<uint32_t> wifi_connected_ip_{0};
     std::atomic<bool> wifi_stopped_event_{false};
     std::atomic<bool> plugins_changed_event_{false};
-    std::atomic<bool> plugin_data_dirty_{false};
-    std::atomic<size_t> plugin_data_slot_{0};
+    std::atomic<uint32_t> plugin_data_dirty_mask_{0};
     std::atomic<bool> status_bar_dirty_{false};
     std::atomic<bool> full_render_requested_{false};
     std::atomic<int> pending_power_action_{0};  // 1=reboot, 2=shutdown

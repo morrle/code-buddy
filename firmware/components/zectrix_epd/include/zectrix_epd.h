@@ -62,6 +62,23 @@ esp_err_t zectrix_epd_power_off(zectrix_epd_handle_t handle);
 bool zectrix_epd_is_powered(zectrix_epd_handle_t handle);
 
 /**
+ * True when the driver holds a valid 1bpp shadow baseline and `framebuffer`
+ * is byte-for-byte identical to what is currently displayed on the panel.
+ */
+bool zectrix_epd_matches_shadow_1bpp(zectrix_epd_handle_t handle,
+                                     const uint8_t* framebuffer,
+                                     size_t framebuffer_size);
+
+/**
+ * True when the driver holds a valid 1bpp shadow baseline and every pixel in
+ * `rect` already matches `pixels` (packed MSB-first, 1=white).
+ */
+bool zectrix_epd_matches_shadow_rect_1bpp(zectrix_epd_handle_t handle,
+                                          const zectrix_epd_rect_t* rect,
+                                          const uint8_t* pixels,
+                                          size_t pixels_size);
+
+/**
  * Full-screen black/white refresh.
  *
  * Format: 400x300, row-major, MSB first, 1=white and 0=black.

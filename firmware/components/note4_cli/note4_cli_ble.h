@@ -72,6 +72,7 @@ private:
     void SendRpcResponseFrames(uint16_t conn_handle, const std::string& payload);
     void SendLogRawText(const std::string& text);
     void NotifyState(BleIconState state);
+    void SyncLogHubSubscription();
 
     Note4CliRpc* rpc_ = nullptr;
     Note4CliLogHub* log_hub_ = nullptr;
@@ -88,6 +89,7 @@ private:
     std::atomic<bool> rpc_tx_subscribed_{false};
     std::atomic<bool> log_tx_subscribed_{false};
     std::atomic<bool> log_stream_enabled_{false};
+    std::atomic<bool> log_hub_counted_{false};
 
     uint16_t rpc_rx_val_handle_ = 0;
     uint16_t rpc_tx_val_handle_ = 0;
@@ -102,6 +104,7 @@ private:
     struct PendingRpc {
         uint16_t conn_handle = 0xFFFF;
         std::string payload;
+        bool is_stream_push = false;
     };
     std::mutex queue_mutex_;
     std::deque<PendingRpc> rpc_queue_;

@@ -219,6 +219,7 @@ void Note4CliBle::Stop() {
     enabled_.store(false, std::memory_order_release);
     connected_.store(false, std::memory_order_release);
     log_stream_enabled_.store(false, std::memory_order_release);
+    SyncLogHubSubscription();
 
     if (log_hub_ != nullptr && log_sink_id_ != 0) {
         log_hub_->RemoveSink(log_sink_id_);
@@ -244,8 +245,19 @@ void Note4CliBle::Stop() {
     }
 }
 
+void Note4CliBle::SyncLogHubSubscription() {
+    const bool want = log_stream_enabled_.load(std::memory_order_acquire) &&
+                      log_tx_subscribed_.load(std::memory_order_acquire) &&
+                      connected_.load(std::memory_order_acquire);
+    const bool prev = log_hub_counted_.exchange(want, std::memory_order_acq_rel);
+    if (log_hub_ != nullptr && want != prev) {
+        log_hub_->SetLiveSubscriberDelta(want ? 1 : -1);
+    }
+}
+
 void Note4CliBle::SetLogSubscription(bool enabled, size_t tail_lines) {
     log_stream_enabled_.store(enabled, std::memory_order_release);
+    SyncLogHubSubscription();
     if (enabled && log_hub_ != nullptr && tail_lines > 0 &&
         log_tx_subscribed_.load(std::memory_order_acquire) &&
         connected_.load(std::memory_order_acquire)) {
@@ -381,6 +393,7 @@ int Note4CliBle::GapEventCb(struct ble_gap_event* event, void* arg) {
             self->rpc_tx_subscribed_.store(false, std::memory_order_release);
             self->log_tx_subscribed_.store(false, std::memory_order_release);
             self->log_stream_enabled_.store(false, std::memory_order_release);
+            self->SyncLogHubSubscription();
             {
                 std::lock_guard<std::mutex> lock(self->rx_mutex_);
                 self->rpc_reassembler_.Reset();
@@ -413,6 +426,7 @@ int Note4CliBle::GapEventCb(struct ble_gap_event* event, void* arg) {
                     self->log_stream_enabled_.store(false,
                                                     std::memory_order_release);
                 }
+                self->SyncLogHubSubscription();
             }
             return 0;
 
@@ -457,7 +471,7 @@ int Note4CliBle::GattAccessCb(uint16_t conn_handle,
                 std::lock_guard<std::mutex> lock(self->queue_mutex_);
                 if (self->rpc_queue_.size() < 8) {
                     self->rpc_queue_.push_back(
-                        {conn_handle, std::move(full_msg)});
+                        {conn_handle, std::move(full_msg), false});
                 }
             }
             if (self->worker_sem_ != nullptr) {
@@ -474,8 +488,19 @@ int Note4CliBle::GattAccessCb(uint16_t conn_handle,
             std::lock_guard<std::mutex> lock(self->rx_mutex_);
             complete = self->stream_reassembler_.Push(flat, copied, &full_msg);
         }
-        if (complete && self->rpc_ != nullptr) {
-            self->rpc_->HandleStreamPushJson(full_msg, nullptr, nullptr);
+        if (complete) {
+            // Dispatch onto worker task (12KB stack) instead of parsing JSON
+            // inside the smaller NimBLE host task stack.
+            {
+                std::lock_guard<std::mutex> lock(self->queue_mutex_);
+                if (self->rpc_queue_.size() < 16) {
+                    self->rpc_queue_.push_back(
+                        {conn_handle, std::move(full_msg), true});
+                }
+            }
+            if (self->worker_sem_ != nullptr) {
+                xSemaphoreGive(self->worker_sem_);
+            }
         }
         return 0;
     }
@@ -493,7 +518,7 @@ void Note4CliBle::WorkerTaskEntry(void* arg) {
 
 void Note4CliBle::WorkerLoop() {
     while (running_.load(std::memory_order_acquire)) {
-        xSemaphoreTake(worker_sem_, pdMS_TO_TICKS(2000));
+        xSemaphoreTake(worker_sem_, portMAX_DELAY);
         while (running_.load(std::memory_order_acquire)) {
             PendingRpc item;
             {
@@ -508,6 +533,10 @@ void Note4CliBle::WorkerLoop() {
             if (rpc_ == nullptr) {
                 continue;
             }
+            if (item.is_stream_push) {
+                rpc_->HandleStreamPushJson(item.payload, nullptr, nullptr);
+                continue;
+            }
             const std::string resp = rpc_->HandleRpcEnvelope(
                 item.payload, Note4CliTransportKind::kBle);
             SendRpcResponseFrames(item.conn_handle, resp);
@@ -518,7 +547,8 @@ void Note4CliBle::WorkerLoop() {
 void Note4CliBle::SendRpcResponseFrames(uint16_t conn_handle,
                                         const std::string& payload) {
     if (!connected_.load(std::memory_order_acquire) ||
-        conn_handle == BLE_HS_CONN_HANDLE_NONE) {
+        conn_handle == BLE_HS_CONN_HANDLE_NONE ||
+        conn_handle != conn_handle_.load(std::memory_order_acquire)) {
         return;
     }
 

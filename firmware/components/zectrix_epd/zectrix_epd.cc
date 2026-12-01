@@ -72,6 +72,9 @@ struct zectrix_epd_t {
     SemaphoreHandle_t mutex = nullptr;
     uint8_t* shadow = nullptr;
     uint8_t* dma_buffer = nullptr;
+    uint8_t* batch_buffer = nullptr;
+    uint8_t cached_temperature = 25;
+    int64_t last_temp_read_us = -1;
     bool owns_bus = false;
     bool bus_initialized = false;
     bool receive_mode = false;
@@ -275,6 +278,13 @@ struct zectrix_epd_t {
     }
 
     esp_err_t PowerOnLocked() {
+        if (spi == nullptr) {
+            esp_err_t spi_err = ConfigureSpi(false);
+            if (spi_err != ESP_OK) {
+                ESP_LOGE(kTag, "SPI recovery failed: %s", esp_err_to_name(spi_err));
+                return spi_err;
+            }
+        }
         if (powered && controller_ready) {
             return ESP_OK;
         }
@@ -330,15 +340,36 @@ struct zectrix_epd_t {
     }
 
     esp_err_t SetTemperatureForOtp() {
-        esp_err_t err = SendCommand(0x40);
-        if (err == ESP_OK) err = WaitBusy("temperature read");
-        uint8_t temperature = 25;
-        if (err == ESP_OK && owns_bus) {
-            err = ReadData(&temperature);
-        }
-        if (err == ESP_ERR_NOT_SUPPORTED) {
-            temperature = 25;
-            err = ESP_OK;
+        constexpr int64_t kTempCacheTtlUs = 600LL * 1000000LL;  // 10 minutes
+        const int64_t now_us = esp_timer_get_time();
+        uint8_t temperature = cached_temperature;
+        const bool need_temp_read =
+            owns_bus &&
+            (last_temp_read_us < 0 || (now_us - last_temp_read_us) >= kTempCacheTtlUs);
+
+        esp_err_t err = ESP_OK;
+        if (need_temp_read) {
+            err = SendCommand(0x40);
+            if (err == ESP_OK) err = WaitBusy("temperature read");
+            if (err == ESP_OK) {
+                uint8_t measured = cached_temperature;
+                esp_err_t rd_err = ReadData(&measured);
+                if (rd_err == ESP_OK) {
+                    temperature = measured;
+                    cached_temperature = measured;
+                    last_temp_read_us = now_us;
+                } else {
+                    // Gracefully fall back to cached temperature rather than
+                    // failing the refresh; ensure TX SPI mode is restored.
+                    ESP_LOGW(kTag, "temperature sensor read failed (%s); using %uC",
+                             esp_err_to_name(rd_err),
+                             static_cast<unsigned>(cached_temperature));
+                    if (spi == nullptr || receive_mode) {
+                        err = ConfigureSpi(false);
+                    }
+                    last_temp_read_us = now_us;
+                }
+            }
         }
         uint8_t encoded = 244;
         if (temperature <= 5) encoded = 232;
@@ -387,14 +418,16 @@ struct zectrix_epd_t {
     }
 
     esp_err_t WriteOtpFrame(const uint8_t* framebuffer) {
+        if (batch_buffer == nullptr) {
+            return ESP_ERR_INVALID_STATE;
+        }
         esp_err_t err = SetTemperatureForOtp();
         if (err == ESP_OK) err = SendCommand(0x10);
         constexpr int kBatchRows = static_cast<int>(kMaxTransferSize / kNativeStride);
-        std::array<uint8_t, kBatchRows * kNativeStride> batch = {};
         int y = 0;
         while (err == ESP_OK && y < kHeight) {
             const int rows = std::min(kBatchRows, kHeight - y);
-            uint8_t* dst = batch.data();
+            uint8_t* dst = batch_buffer;
             for (int r = 0; r < rows; ++r) {
                 const uint8_t* src =
                     framebuffer + static_cast<size_t>(y + r) * kBwStride;
@@ -404,7 +437,7 @@ struct zectrix_epd_t {
                     *dst++ = kNibbleTo2bpp[input & 0x0F];
                 }
             }
-            err = SendBytes(batch.data(), static_cast<size_t>(rows) * kNativeStride);
+            err = SendBytes(batch_buffer, static_cast<size_t>(rows) * kNativeStride);
             y += rows;
         }
         if (err == ESP_OK) err = TriggerOtpRefresh();
@@ -412,15 +445,17 @@ struct zectrix_epd_t {
     }
 
     esp_err_t DisplayOtpWhiteBase() {
+        if (batch_buffer == nullptr) {
+            return ESP_ERR_INVALID_STATE;
+        }
         constexpr int kBatchRows = static_cast<int>(kMaxTransferSize / kNativeStride);
-        std::array<uint8_t, kBatchRows * kNativeStride> white_batch = {};
-        white_batch.fill(0x55);
+        std::memset(batch_buffer, 0x55, static_cast<size_t>(kBatchRows) * kNativeStride);
         esp_err_t err = SetTemperatureForOtp();
         if (err == ESP_OK) err = SendCommand(0x10);
         int y = 0;
         while (err == ESP_OK && y < kHeight) {
             const int rows = std::min(kBatchRows, kHeight - y);
-            err = SendBytes(white_batch.data(),
+            err = SendBytes(batch_buffer,
                             static_cast<size_t>(rows) * kNativeStride);
             y += rows;
         }
@@ -565,7 +600,7 @@ extern "C" void zectrix_epd_get_default_config(zectrix_epd_config_t* config) {
     config->pin_busy = GPIO_NUM_8;
     config->pin_power = GPIO_NUM_6;
     config->spi_clock_hz = 20 * 1000 * 1000;
-    config->busy_timeout_ms = 2000;
+    config->busy_timeout_ms = 5000;
     config->initialize_spi_bus = true;
 }
 
@@ -591,13 +626,22 @@ extern "C" esp_err_t zectrix_epd_new(const zectrix_epd_config_t* config,
     }
     epd->mutex = xSemaphoreCreateMutex();
     epd->shadow = static_cast<uint8_t*>(
-        heap_caps_malloc(ZECTRIX_EPD_1BPP_FRAME_BYTES, MALLOC_CAP_8BIT));
+        heap_caps_malloc(ZECTRIX_EPD_1BPP_FRAME_BYTES,
+                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (epd->shadow == nullptr) {
+        epd->shadow = static_cast<uint8_t*>(
+            heap_caps_malloc(ZECTRIX_EPD_1BPP_FRAME_BYTES, MALLOC_CAP_8BIT));
+    }
     epd->dma_buffer = static_cast<uint8_t*>(heap_caps_malloc(
         kMaxTransferSize, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
-    if (epd->mutex == nullptr || epd->shadow == nullptr || epd->dma_buffer == nullptr) {
+    epd->batch_buffer = static_cast<uint8_t*>(
+        heap_caps_malloc(kMaxTransferSize, MALLOC_CAP_8BIT));
+    if (epd->mutex == nullptr || epd->shadow == nullptr ||
+        epd->dma_buffer == nullptr || epd->batch_buffer == nullptr) {
         if (epd->mutex != nullptr) vSemaphoreDelete(epd->mutex);
         if (epd->shadow != nullptr) heap_caps_free(epd->shadow);
         if (epd->dma_buffer != nullptr) heap_caps_free(epd->dma_buffer);
+        if (epd->batch_buffer != nullptr) heap_caps_free(epd->batch_buffer);
         delete epd;
         return ESP_ERR_NO_MEM;
     }
@@ -632,6 +676,7 @@ extern "C" esp_err_t zectrix_epd_new(const zectrix_epd_config_t* config,
         vSemaphoreDelete(epd->mutex);
         heap_caps_free(epd->shadow);
         heap_caps_free(epd->dma_buffer);
+        heap_caps_free(epd->batch_buffer);
         delete epd;
         return err;
     }
@@ -656,6 +701,7 @@ extern "C" esp_err_t zectrix_epd_del(zectrix_epd_handle_t handle) {
     vSemaphoreDelete(handle->mutex);
     heap_caps_free(handle->shadow);
     heap_caps_free(handle->dma_buffer);
+    heap_caps_free(handle->batch_buffer);
     delete handle;
     return result;
 }
@@ -676,6 +722,60 @@ extern "C" bool zectrix_epd_is_powered(zectrix_epd_handle_t handle) {
     if (handle == nullptr) return false;
     MutexGuard guard(handle->mutex);
     return guard.locked() && handle->powered;
+}
+
+extern "C" bool zectrix_epd_matches_shadow_1bpp(zectrix_epd_handle_t handle,
+                                                const uint8_t* framebuffer,
+                                                size_t framebuffer_size) {
+    if (handle == nullptr || framebuffer == nullptr ||
+        framebuffer_size != ZECTRIX_EPD_1BPP_FRAME_BYTES) {
+        return false;
+    }
+    MutexGuard guard(handle->mutex);
+    if (!guard.locked() || !handle->shadow_valid || handle->shadow == nullptr) {
+        return false;
+    }
+    return std::memcmp(handle->shadow, framebuffer, framebuffer_size) == 0;
+}
+
+extern "C" bool zectrix_epd_matches_shadow_rect_1bpp(
+    zectrix_epd_handle_t handle, const zectrix_epd_rect_t* rect,
+    const uint8_t* pixels, size_t pixels_size) {
+    if (handle == nullptr || rect == nullptr || pixels == nullptr ||
+        rect->x < 0 || rect->y < 0 || rect->width <= 0 || rect->height <= 0 ||
+        rect->x + rect->width > kWidth || rect->y + rect->height > kHeight) {
+        return false;
+    }
+    const size_t source_stride = static_cast<size_t>((rect->width + 7) / 8);
+    if (pixels_size != source_stride * static_cast<size_t>(rect->height)) {
+        return false;
+    }
+    MutexGuard guard(handle->mutex);
+    if (!guard.locked() || !handle->shadow_valid || handle->shadow == nullptr) {
+        return false;
+    }
+    if ((rect->x & 7) == 0 && (rect->width & 7) == 0) {
+        const size_t col_byte = static_cast<size_t>(rect->x >> 3);
+        for (int row = 0; row < rect->height; ++row) {
+            const uint8_t* sh_row =
+                handle->shadow + static_cast<size_t>(rect->y + row) * kBwStride +
+                col_byte;
+            const uint8_t* px_row = pixels + static_cast<size_t>(row) * source_stride;
+            if (std::memcmp(sh_row, px_row, source_stride) != 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+    for (int y = 0; y < rect->height; ++y) {
+        for (int x = 0; x < rect->width; ++x) {
+            if (ReadPackedBit(handle->shadow, kBwStride, rect->x + x, rect->y + y) !=
+                ReadPackedBit(pixels, source_stride, x, y)) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 extern "C" esp_err_t zectrix_epd_refresh_full_1bpp(zectrix_epd_handle_t handle,
@@ -715,7 +815,8 @@ extern "C" esp_err_t zectrix_epd_refresh_partial_1bpp(
     }
     MutexGuard guard(handle->mutex);
     if (!guard.locked()) return ESP_FAIL;
-    if (!handle->powered || !handle->controller_ready || !handle->shadow_valid) {
+    if (!handle->powered || !handle->controller_ready || !handle->shadow_valid ||
+        handle->batch_buffer == nullptr) {
         return ESP_ERR_INVALID_STATE;
     }
 
@@ -733,7 +834,7 @@ extern "C" esp_err_t zectrix_epd_refresh_partial_1bpp(
     const int y1 = rect->y + rect->height - 1;
     const int output_stride = ((x1 - x0 + 1) / 8) * 2;
     const int batch_rows = std::max(1, static_cast<int>(kMaxTransferSize) / output_stride);
-    std::array<uint8_t, kMaxTransferSize> batch = {};
+    uint8_t* batch = handle->batch_buffer;
 
     err = handle->SendCommand(0x50);
     if (err == ESP_OK) err = handle->SendData(0x77);
@@ -750,7 +851,7 @@ extern "C" esp_err_t zectrix_epd_refresh_partial_1bpp(
     while (err == ESP_OK && y <= y1) {
         const int rows = std::min(batch_rows, y1 - y + 1);
         for (int r = 0; r < rows; ++r) {
-            uint8_t* line = batch.data() + static_cast<size_t>(r) * output_stride;
+            uint8_t* line = batch + static_cast<size_t>(r) * output_stride;
             std::memset(line, 0, static_cast<size_t>(output_stride));
             const int cur_y = y + r;
             for (int x = x0; x <= x1; ++x) {
@@ -765,7 +866,7 @@ extern "C" esp_err_t zectrix_epd_refresh_partial_1bpp(
                     static_cast<uint8_t>(transition << (6 - (relative_x & 3) * 2));
             }
         }
-        err = handle->SendBytes(batch.data(), static_cast<size_t>(rows) * output_stride);
+        err = handle->SendBytes(batch, static_cast<size_t>(rows) * output_stride);
         y += rows;
     }
     if (err == ESP_OK) err = handle->TriggerOtpRefresh();

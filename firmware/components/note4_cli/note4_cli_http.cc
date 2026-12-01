@@ -23,7 +23,7 @@ namespace {
 
 constexpr char kTag[] = "note4_cli_http";
 constexpr size_t kMaxJsonBodyBytes = 16384;
-constexpr int kMaxRecvTimeouts = 3;
+constexpr int kMaxRecvTimeouts = 2;
 constexpr int kMaxPendingWsMsgs = 32;
 
 Note4CliHttp* FromReq(httpd_req_t* req) {
@@ -142,8 +142,8 @@ esp_err_t Note4CliHttp::Start(uint16_t port) {
     cfg.max_uri_handlers = 24;
     cfg.max_open_sockets = 7;
     cfg.lru_purge_enable = true;
-    cfg.recv_wait_timeout = 10;
-    cfg.send_wait_timeout = 10;
+    cfg.recv_wait_timeout = 5;
+    cfg.send_wait_timeout = 5;
     cfg.uri_match_fn = httpd_uri_match_wildcard;
     cfg.close_fn = &Note4CliHttp::OnCloseSocket;
 
@@ -203,15 +203,21 @@ void Note4CliHttp::Stop() {
         log_sink_id_ = 0;
     }
     httpd_handle_t srv = nullptr;
+    size_t dropped_clients = 0;
     {
         std::lock_guard<std::mutex> lock(ws_mutex_);
+        dropped_clients = ws_clients_.size();
         ws_clients_.clear();
         srv = server_;
         server_ = nullptr;
     }
+    if (log_hub_ != nullptr && dropped_clients > 0) {
+        log_hub_->SetLiveSubscriberDelta(-static_cast<int>(dropped_clients));
+    }
     if (srv != nullptr) {
         httpd_stop(srv);
     }
+    pending_ws_msgs_.store(0, std::memory_order_release);
     Note4CliHttp* expected = this;
     g_http_instance.compare_exchange_strong(expected, nullptr,
                                             std::memory_order_acq_rel);
@@ -227,29 +233,40 @@ void Note4CliHttp::OnCloseSocket(httpd_handle_t hd, int sockfd) {
 }
 
 void Note4CliHttp::AddWsClient(int fd) {
-    std::lock_guard<std::mutex> lock(ws_mutex_);
-    if (std::find(ws_clients_.begin(), ws_clients_.end(), fd) ==
-        ws_clients_.end()) {
-        ws_clients_.push_back(fd);
+    bool added = false;
+    {
+        std::lock_guard<std::mutex> lock(ws_mutex_);
+        if (std::find(ws_clients_.begin(), ws_clients_.end(), fd) ==
+            ws_clients_.end()) {
+            ws_clients_.push_back(fd);
+            added = true;
+        }
+    }
+    if (added && log_hub_ != nullptr) {
+        log_hub_->SetLiveSubscriberDelta(1);
     }
 }
 
 void Note4CliHttp::RemoveWsClient(int fd) {
-    std::lock_guard<std::mutex> lock(ws_mutex_);
-    ws_clients_.erase(std::remove(ws_clients_.begin(), ws_clients_.end(), fd),
-                      ws_clients_.end());
+    size_t removed = 0;
+    {
+        std::lock_guard<std::mutex> lock(ws_mutex_);
+        const size_t before = ws_clients_.size();
+        ws_clients_.erase(std::remove(ws_clients_.begin(), ws_clients_.end(), fd),
+                          ws_clients_.end());
+        removed = before - ws_clients_.size();
+    }
+    if (removed > 0 && log_hub_ != nullptr) {
+        log_hub_->SetLiveSubscriberDelta(-static_cast<int>(removed));
+    }
 }
 
 void Note4CliHttp::SendWsTextAsync(int fd, const std::string& text) {
     if (fd < 0 || text.empty()) {
         return;
     }
-    httpd_handle_t srv = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(ws_mutex_);
-        srv = server_;
-    }
-    if (srv == nullptr) {
+    std::lock_guard<std::mutex> lock(ws_mutex_);
+    if (server_ == nullptr) {
         return;
     }
     if (pending_ws_msgs_.fetch_add(1, std::memory_order_acq_rel) >=
@@ -262,11 +279,11 @@ void Note4CliHttp::SendWsTextAsync(int fd, const std::string& text) {
         pending_ws_msgs_.fetch_sub(1, std::memory_order_acq_rel);
         return;
     }
-    msg->hd = srv;
+    msg->hd = server_;
     msg->fd = fd;
     msg->payload = text;
     msg->pending_counter = &pending_ws_msgs_;
-    if (httpd_queue_work(srv, WsSendWorkFn, msg) != ESP_OK) {
+    if (httpd_queue_work(server_, WsSendWorkFn, msg) != ESP_OK) {
         pending_ws_msgs_.fetch_sub(1, std::memory_order_acq_rel);
         delete msg;
     }

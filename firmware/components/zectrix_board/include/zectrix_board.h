@@ -21,6 +21,7 @@ enum class ZectrixButton : uint8_t {
     kDown,
     kOk,
     kUpDown,  // Simultaneous UP + DOWN combo (3s long-press shutdown)
+    kWakeup,  // Internal sentinel to wake WaitButton() immediately on async events
 };
 
 enum class ZectrixButtonAction : uint8_t {
@@ -48,6 +49,8 @@ public:
 
     esp_err_t Init();
     bool WaitButton(ZectrixButtonEvent* event, TickType_t timeout);
+    void WakeWait();
+    bool IsUsbPowerPresent() const;
 
     RtcPcf8563* rtc() const { return rtc_.get(); }
     AudioCodec* PrepareAudio();

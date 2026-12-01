@@ -43,6 +43,10 @@ public:
     uint32_t AddSink(LogSinkFn sink);
     void RemoveSink(uint32_t sink_id);
 
+    // Track whether any client is actively subscribed to live log streaming.
+    // Avoids waking the fan-out task and copying sinks when no listener exists.
+    void SetLiveSubscriberDelta(int delta);
+
 private:
     static int VprintfHook(const char* fmt, va_list args);
     static void DispatchTaskEntry(void* arg);
@@ -68,6 +72,7 @@ private:
     mutable std::mutex sinks_mutex_;
     uint32_t next_sink_id_ = 1;
     std::vector<SinkEntry> sinks_;
+    std::atomic<int> live_subscribers_{0};
 };
 
 #endif  // NOTE4_CLI_LOG_HUB_H_
