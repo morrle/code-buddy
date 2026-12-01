@@ -85,6 +85,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
+      - name: Verify centralized version consistency
+        if: matrix.platform == 'macos'
+        run: python3 scripts/release.py check
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -144,19 +148,79 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
       - name: Download all artifacts
         uses: actions/download-artifact@v8
         with:
           path: release-assets
           merge-multiple: true
 
+      - name: Extract release notes from CHANGELOG.md & CHANGELOG_zh.md
+        id: notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/release.py check --tag "${GITHUB_REF_NAME}" || \
+            echo "::warning::Release metadata check reported a mismatch for ${GITHUB_REF_NAME}"
+
+          has_any=false
+          : > release_notes.md
+
+          if python3 scripts/extract_changelog.py "${GITHUB_REF_NAME}" --file CHANGELOG_zh.md > notes_zh.md; then
+            {
+              echo "## 更新说明（简体中文）"
+              echo ""
+              cat notes_zh.md
+            } >> release_notes.md
+            has_any=true
+          fi
+
+          if python3 scripts/extract_changelog.py "${GITHUB_REF_NAME}" --file CHANGELOG.md > notes_en.md; then
+            if [ "$has_any" = "true" ]; then
+              printf "\n---\n\n" >> release_notes.md
+            fi
+            {
+              echo "## Release Notes (English)"
+              echo ""
+              cat notes_en.md
+            } >> release_notes.md
+            has_any=true
+          fi
+
+          if [ "$has_any" = "true" ]; then
+            {
+              echo ""
+              echo "---"
+              echo ""
+              echo "### Release Assets / 发布产物"
+              echo "- \`code-buddy-esp32s3-merged.bin\`: Merged ESP32-S3 firmware image (flash at offset \`0x0\`)"
+              echo "- \`code-buddy-macos-arm64\` / \`code-buddy-windows-x86_64.exe\`: Companion CLI binaries"
+              echo "- \`*.sha256\`: SHA-256 checksums for all release binaries"
+            } >> release_notes.md
+            echo "has_notes=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::No changelog entry found for ${GITHUB_REF_NAME}; falling back to GitHub auto-generated notes."
+            echo "has_notes=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           ls -lh release-assets
-          gh release create "${GITHUB_REF_NAME}" release-assets/* \
-            --repo "${GITHUB_REPOSITORY}" \
-            --verify-tag \
-            --title "code-buddy ${GITHUB_REF_NAME}" \
-            --generate-notes
+          if [ "${{ steps.notes.outputs.has_notes }}" = "true" ]; then
+            gh release create "${GITHUB_REF_NAME}" release-assets/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --verify-tag \
+              --title "code-buddy ${GITHUB_REF_NAME}" \
+              --notes-file release_notes.md
+          else
+            gh release create "${GITHUB_REF_NAME}" release-assets/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --verify-tag \
+              --title "code-buddy ${GITHUB_REF_NAME}" \
+              --generate-notes
+          fi

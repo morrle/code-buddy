@@ -11,12 +11,13 @@
 #include "note4_canvas.h"
 #include "note4_config.h"
 #include "note4_status_bar.h"
+#include "note4_version.h"
 #include "zectrix_board.h"
 #include "zectrix_epd.h"
 
 struct Note4DeviceAboutInfo {
     const char* app_name = "Zectrix NOTE4 Dashboard";
-    const char* firmware_version = "v0.5.0";
+    const char* firmware_version = kNote4FirmwareVersion;
     const char* build_time = __DATE__ " " __TIME__;
     const char* idf_version = "";
     char wifi_mac[24] = {};

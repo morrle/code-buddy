@@ -115,7 +115,7 @@ void Note4CliServer::OnWifiConnected(uint32_t ipv4_addr) {
     }
     if (mdns_ != nullptr && ipv4_addr != 0) {
         const std::string fw_ver = host_.firmware_version.empty()
-                                       ? std::string("v0.5.1")
+                                       ? std::string(kNote4FirmwareVersion)
                                        : host_.firmware_version;
         mdns_->Start(device_instance_name_, device_instance_name_, http_port_,
                      ipv4_addr, fw_ver, mac_sta_str_);

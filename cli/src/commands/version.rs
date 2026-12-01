@@ -6,7 +6,7 @@ use crate::protocol::PROTOCOL_VERSION;
 use crate::ui;
 
 pub fn run_version(global: &GlobalArgs) {
-    let version = env!("CARGO_PKG_VERSION");
+    let version = env!("CB_APP_VERSION");
     let git_hash = env!("CB_GIT_HASH");
     let target = env!("CB_BUILD_TARGET");
 

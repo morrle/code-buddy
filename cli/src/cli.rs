@@ -7,7 +7,7 @@ use crate::protocol::{BackupScope, RefreshTarget, TransportKind, WifiMode};
 #[derive(Debug, Parser)]
 #[command(
     name = "code-buddy",
-    version = env!("CARGO_PKG_VERSION"),
+    version = env!("CB_APP_VERSION"),
     about = "code-buddy 配套 CLI 工具 — 通过 USB / Wi-Fi / BLE 管理 ESP32-S3 墨水屏桌面搭子",
     long_about = "code-buddy (Zectrix Note 4) 官方配套命令行工具。\n\
 支持蓝牙 BLE、Wi-Fi 与 USB 三种连接方式，提供设备发现与连接、固件备份、.n4p 桌面插件导入/替换（禁止跳号）、\

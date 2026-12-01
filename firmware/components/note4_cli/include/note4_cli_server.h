@@ -14,6 +14,7 @@
 #include "note4_plugin_manager.h"
 #include "note4_status_bar.h"
 #include "note4_text_stream.h"
+#include "note4_version.h"
 #include "note4_wifi.h"
 #include "zectrix_board.h"
 
@@ -45,7 +46,7 @@ struct Note4CliRefreshResult {
 };
 
 struct Note4CliHostCallbacks {
-    std::string firmware_version = "v0.5.0";
+    std::string firmware_version = kNote4FirmwareVersion;
     Note4TextStream* text_stream = nullptr;
     Note4PluginManager* plugin_manager = nullptr;
     Note4WifiManager* wifi_manager = nullptr;

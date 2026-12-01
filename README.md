@@ -8,6 +8,7 @@
 [![Target](https://img.shields.io/badge/Target-ESP32--S3-007ACC)](https://www.espressif.com/en/products/socs/esp32-s3)
 [![Display](https://img.shields.io/badge/Display-4.2%22%20400%C3%97300%20E--Paper-222222)](#hardware-specifications)
 [![Plugin Format](https://img.shields.io/badge/Plugins-.n4p%20Single--File-2EA44F)](./plugins/README.md)
+[![Changelog](https://img.shields.io/badge/Changelog-Keep%20a%20Changelog-E05735)](./CHANGELOG.md)
 
 **English** | [简体中文](./README_zh.md)
 
@@ -106,8 +107,12 @@ code-buddy agent serve
 
 ```text
 code-buddy/
+├── VERSION                                # Single source of truth for firmware & CLI version
+├── CHANGELOG.md                           # Release history (English, Keep a Changelog 1.1.0)
+├── CHANGELOG_zh.md                        # Release history (简体中文)
 ├── README.md                              # Project documentation (English)
 ├── README_zh.md                           # Project documentation (简体中文)
+├── scripts/                               # Release & changelog automation (`release.py`, `extract_changelog.py`)
 ├── env.sh                                 # Optional helper to activate a local ESP-IDF v5.5 toolchain
 ├── firmware/                              # ESP-IDF v5.5 custom firmware (ESP32-S3)
 │   ├── CMakeLists.txt
@@ -253,6 +258,27 @@ See [plugins/README.md](./plugins/README.md) for the complete schema, supported 
 - [x] Multi-day standby power & long-run stability hardening (tickless light sleep, BLE modem sleep, PSRAM TLS offload, shadow-diff EPD skip, Wi-Fi auto-reconnect)
 - [ ] Additional community desktop plugins (Pomodoro, GitHub/CI monitor, Calendar/Todo)
 - [ ] Over-the-Air (OTA) firmware updates
+
+---
+
+## Versioning & Releases
+
+- **Single Source of Truth**: The project version is declared once in the root [`VERSION`](./VERSION) file (SemVer `MAJOR.MINOR.PATCH`). ESP-IDF CMake (`firmware/CMakeLists.txt` -> `note4_version.h`) and Cargo (`cli/build.rs` -> `CB_APP_VERSION`) both read it automatically at build time.
+- **Changelog**: All notable changes are recorded in [`CHANGELOG.md`](./CHANGELOG.md) following [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+- **Release Workflow**:
+  ```bash
+  # 1. Bump VERSION, sync cli/Cargo.toml + Cargo.lock, and insert a new release section in CHANGELOG.md / CHANGELOG_zh.md
+  python3 scripts/release.py bump 0.5.2
+
+  # 2. Review CHANGELOG.md and commit the release preparation
+  git commit -am "chore(release): prepare v0.5.2"
+
+  # 3. Create an annotated git tag populated with the release notes from CHANGELOG.md
+  python3 scripts/release.py tag
+
+  # 4. Push commit & tag (GitHub Actions builds firmware/CLI and publishes the GitHub Release with notes from CHANGELOG.md)
+  git push origin main && git push origin v0.5.2
+  ```
 
 ---
 

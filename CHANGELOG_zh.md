@@ -1,0 +1,49 @@
+# 版本变更日志
+
+[English](./CHANGELOG.md) | **简体中文**
+
+本文件记录 **code-buddy**（ESP32-S3 固件、Rust 配套 CLI 与内置 `.n4p` 桌面插件）所有已发布版本的变更记录。
+
+格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本 2.0.0（SemVer）](https://semver.org/lang/zh-CN/)。
+
+> **版本号唯一数据源**：全项目版本号统一维护在根目录 [`VERSION`](./VERSION)，编译时自动注入 ESP-IDF 固件与 Rust CLI。发版时请使用 `python3 scripts/release.py` 一键更新版本号、生成变更日志章节并创建带更新说明的 Git Tag。
+
+## [0.5.2] - 2026-12-02
+
+### 新增
+- 通过根目录 [`VERSION`](./VERSION) 文件实现项目版本号集中管理，编译时自动注入 ESP-IDF 固件（`PROJECT_VER` / `note4_version.h`）和 Rust CLI（`cli/build.rs` -> `CB_APP_VERSION`），清理分散在各源码文件中的硬编码版本号。
+- 新增中英双语版本变更日志（[`CHANGELOG_zh.md`](./CHANGELOG_zh.md) 与 [`CHANGELOG.md`](./CHANGELOG.md)），并配套发版脚本（`scripts/release.py`、`scripts/extract_changelog.py`），支持一键升版、一致性校验、创建含更新说明的附注标签（Annotated Tag）以及 CI 自动提取双语更新说明发布 GitHub Release。
+
+### 修复
+- 对齐 `code-buddy agent init` 与 `code-buddy agent serve` 中 ZCode 的 `hooks.events` 配置格式及 Antigravity `Stop` hook 数据结构。
+
+## [0.5.1] - 2026-12-02
+
+> 说明：该版本 Git Tag 为 `v0.51`；后续版本将严格遵循 `vX.Y.Z` 命名规范。
+
+### 新增
+- **桌面 2 — 多 Agent 任务监控看板**（`plugins/desktop2_agent` -> `plugins/dist/desktop2_agent.n4p` 及交互式原型 `prototype/desktop2_agent.html`）：内置 Codex / Antigravity / ZCode 1bpp 图标，支持按优先级置顶告警（`待审批`、`待确认`、`异常中断`、`执行中`、`已完成`）、多页翻页（每页 4 条，最多 16 条）、设备端 15 秒本地计时、超 12 条自动清理已完成任务，以及 UTF-8 按像素宽度自动省略截断。
+- **CLI 多 Agent Hooks 聚合服务**：新增 `code-buddy agent init`（`--codex`、`--zcode`、`--agy`、`--all`、`--status`、`--remove`）一键配置 hooks，以及按需启动的本地状态聚合服务 `code-buddy agent serve`，通过 USB / Wi-Fi / BLE 的 `desktop.push_data` 实时推送任务状态。
+- 固件插件运行时与 CLI RPC 扩展支持 `desktop.push_data` 实时推数、动态图标/状态胶囊绑定与本地分页切片。
+- 新增设备实拍预览图（`docs/images/`）并完善 `README.md` / `README_zh.md` 的桌面 1 与桌面 2 说明。
+
+### 变更
+- 重构实体按键交互手势：长按 `UP`/`DOWN`（1.5 秒）切换桌面或进入负一屏，同时长按 `UP+DOWN`（3.0 秒）安全关机，短按 `UP`/`DOWN` 桌面内翻页，双击 `OK` 一键清理已完成任务（并同步回本地 Hub）。
+- 移除 macOS `x86_64` CI 构建目标，并将 GitHub Actions 工作流各 Action 升级至兼容 Node 24 的版本。
+
+### 修复
+- 全面加固固件长时运行稳定性与多日电池待机续航：将 `>=4KB` 内存分配与 mbedTLS 卸载至 8MB PSRAM 并保留 64KB 内部 SRAM；启用 FreeRTOS Tickless 自动浅睡（连接 USB 时自动暂停）；启用 BLE Modem Sleep（`+3 dBm`）；为 `always_on` 模式增加 Wi-Fi 指数退避自动重连；增加 800ms 推数合并防抖与帧缓冲比对（Shadow Diff），避免无内容变化时的多余墨水屏刷新。
+
+## [0.5.0] - 2026-12-01
+
+### 新增
+- 首次开源发布面向 Zectrix Note 4 的 **code-buddy** ESP32-S3 墨水屏桌面搭子固件（支持 `SSD2683` 4.2 英寸 400×300 墨水屏、`PCF8563` RTC、`ES8311` 音频编解码器、电池供电自锁与实体按键交互）。
+- 解耦单文件 `.n4p` 桌面插件运行时、打包与校验工具（`plugins/tools/pack_plugin.py`）、带原子回退保护的事务化插件更新机制，以及默认**桌面 1 — 天气与时钟看板**（`plugins/dist/desktop1_weather.n4p`）。
+- 永久保留的**负一屏**：闲置时展示实时系统资源监控（CPU、RAM、Flash、电量），接入 CLI 推流后自动切换为 UTF-8 实时文本/日志终端视图。
+- 完整的设备端**设置菜单**（音量与中文整点语音播报、显示与中文字库/全局粗体、时间农历与天气、弱网退避同步、系统维护、关于设备）。
+- 跨平台 **Rust 配套 CLI**（`cli/`）：支持蓝牙 BLE、Wi-Fi（mDNS + HTTP/WebSocket）与 USB 串口三通道连接，提供设备扫描连接、`.n4p` 插件管理、`logs -f` 实时日志、日志/HTTP/WS 推流、配网/定位、硬件诊断与固件备份功能。
+- 配置 GitHub Actions CI/CD 工作流（`.github/workflows/build.yml`），在推送 `v*` 标签时自动构建合并固件镜像、macOS/Windows CLI 二进制与 SHA-256 校验文件并发布 GitHub Release。
+
+[0.5.2]: https://github.com/morrle/code-buddy/compare/v0.51...v0.5.2
+[0.5.1]: https://github.com/morrle/code-buddy/compare/v0.5.0...v0.51
+[0.5.0]: https://github.com/morrle/code-buddy/releases/tag/v0.5.0

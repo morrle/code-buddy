@@ -34,6 +34,7 @@
 #include "note4_sys_metrics.h"
 #include "note4_text_stream.h"
 #include "note4_time_sync.h"
+#include "note4_version.h"
 #include "note4_weather_client.h"
 #include "note4_wifi.h"
 #include "zectrix_board.h"
@@ -42,7 +43,6 @@
 namespace {
 
 constexpr char kTag[] = "note4_app";
-constexpr char kFirmwareVersion[] = "v0.5.1";
 constexpr int64_t kMinusOneMonitorIntervalUs = 5LL * 1000000LL;      // 5 seconds
 constexpr int64_t kStreamMinRefreshIntervalUs = 500000LL;            // 500ms coalescing
 constexpr int64_t kPluginPushMinRefreshIntervalUs = 800000LL;        // 800ms coalescing
@@ -761,7 +761,7 @@ private:
 
     void StartCliServer() {
         Note4CliHostCallbacks cb;
-        cb.firmware_version = kFirmwareVersion;
+        cb.firmware_version = kNote4FirmwareVersion;
         cb.text_stream = &GlobalTextStream();
         cb.plugin_manager = &GlobalPluginManager();
         cb.wifi_manager = &wifi_;
@@ -771,7 +771,7 @@ private:
             const Note4DeviceAboutInfo about = CollectAboutInfo();
             snap.app_name = about.app_name ? about.app_name : "";
             snap.firmware_version =
-                about.firmware_version ? about.firmware_version : kFirmwareVersion;
+                about.firmware_version ? about.firmware_version : kNote4FirmwareVersion;
             snap.build_time = about.build_time ? about.build_time : "";
             snap.idf_version = about.idf_version ? about.idf_version : "";
             snap.rtc_ok = about.rtc_ok;
@@ -1197,7 +1197,7 @@ private:
     Note4DeviceAboutInfo CollectAboutInfo() const {
         Note4DeviceAboutInfo info;
         info.app_name = "Zectrix NOTE4 Dashboard";
-        info.firmware_version = kFirmwareVersion;
+        info.firmware_version = kNote4FirmwareVersion;
         info.build_time = __DATE__ " " __TIME__;
         info.idf_version = esp_get_idf_version();
         info.rtc_ok = (board_.rtc() != nullptr);

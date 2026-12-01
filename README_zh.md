@@ -8,6 +8,7 @@
 [![Target](https://img.shields.io/badge/Target-ESP32--S3-007ACC)](https://www.espressif.com/en/products/socs/esp32-s3)
 [![Display](https://img.shields.io/badge/Display-4.2%22%20400%C3%97300%20E--Paper-222222)](#硬件规格)
 [![Plugin Format](https://img.shields.io/badge/Plugins-.n4p%20%E5%8D%95%E6%96%87%E4%BB%B6%E6%8F%92%E4%BB%B6-2EA44F)](./plugins/README.md)
+[![Changelog](https://img.shields.io/badge/Changelog-Keep%20a%20Changelog-E05735)](./CHANGELOG_zh.md)
 
 [English](./README.md) | **简体中文**
 
@@ -106,8 +107,12 @@ code-buddy agent serve
 
 ```text
 code-buddy/
+├── VERSION                                # 固件与 CLI 统一版本号（唯一数据源）
+├── CHANGELOG.md                           # 版本变更日志（英文，遵循 Keep a Changelog 1.1.0）
+├── CHANGELOG_zh.md                        # 版本变更日志（简体中文）
 ├── README.md                              # 项目说明文档（英文）
 ├── README_zh.md                           # 项目说明文档（简体中文）
+├── scripts/                               # 版本发布与日志提取脚本（`release.py`, `extract_changelog.py`）
 ├── env.sh                                 # 本地 ESP-IDF v5.5 工具链激活脚本（可选）
 ├── firmware/                              # ESP-IDF v5.5 自定义固件工程（ESP32-S3）
 │   ├── CMakeLists.txt
@@ -253,6 +258,27 @@ python3 plugins/tools/pack_plugin.py --verify plugins/dist/desktop1_weather.n4p
 - [x] 多日待机低功耗与长稳运行加固（Tickless 自动浅睡、BLE Modem Sleep、mbedTLS PSRAM 卸载、帧缓冲比对跳过无效刷新、Wi-Fi 自动退避重连）
 - [ ] 更多社区桌面插件（番茄钟、GitHub/CI 状态看板、日程待办）
 - [ ] OTA 无线固件升级
+
+---
+
+## 版本管理与发布
+
+- **版本号唯一数据源**：全项目版本号统一维护在根目录 [`VERSION`](./VERSION)（遵循语义化版本 `MAJOR.MINOR.PATCH`）。ESP-IDF 固件构建（`firmware/CMakeLists.txt` -> `note4_version.h`）与 Rust CLI 构建（`cli/build.rs` -> `CB_APP_VERSION`）都会在编译时自动读取。
+- **版本变更日志**：所有功能新增、变更与修复统一记录在 [`CHANGELOG_zh.md`](./CHANGELOG_zh.md) / [`CHANGELOG.md`](./CHANGELOG.md)（遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)）。
+- **标准发版流程**：
+  ```bash
+  # 1. 一键升级 VERSION、同步 cli/Cargo.toml 与 Cargo.lock，并在 CHANGELOG_zh.md / CHANGELOG.md 顶部生成新版本草稿
+  python3 scripts/release.py bump 0.5.2
+
+  # 2. 检查 CHANGELOG.md / CHANGELOG_zh.md 与变更内容并提交
+  git commit -am "chore(release): prepare v0.5.2"
+
+  # 3. 自动校验并创建带完整中英双语更新说明的附注标签（Annotated Tag）
+  python3 scripts/release.py tag
+
+  # 4. 推送代码与标签（GitHub Actions 将自动构建固件/CLI，并提取中英双语更新说明发布 GitHub Release）
+  git push origin main && git push origin v0.5.2
+  ```
 
 ---
 

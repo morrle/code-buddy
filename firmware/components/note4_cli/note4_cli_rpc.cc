@@ -19,6 +19,7 @@
 #include "mbedtls/base64.h"
 #include "mbedtls/sha256.h"
 #include "note4_plugin_format.h"
+#include "note4_version.h"
 #include "sdkconfig.h"
 
 namespace {
@@ -519,7 +520,7 @@ cJSON* Note4CliRpc::BuildDeviceInfoJson() const {
         snap.app_name.empty() ? "Zectrix NOTE4 Dashboard" : snap.app_name.c_str());
     cJSON_AddStringToObject(
         fw, "version",
-        snap.firmware_version.empty() ? "v0.5.1" : snap.firmware_version.c_str());
+        snap.firmware_version.empty() ? kNote4FirmwareVersion : snap.firmware_version.c_str());
     cJSON_AddStringToObject(
         fw, "idf_version",
         snap.idf_version.empty() ? esp_get_idf_version() : snap.idf_version.c_str());
