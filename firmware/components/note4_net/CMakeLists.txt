@@ -1,5 +1,6 @@
 idf_component_register(
     SRCS
+        "note4_http.cc"
         "note4_wifi.cc"
         "note4_time_sync.cc"
         "note4_weather_client.cc"
@@ -11,6 +12,7 @@ idf_component_register(
         esp_netif
         esp_event
         esp_http_client
+        esp_timer
         mbedtls
         json
         nvs_flash

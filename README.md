@@ -17,7 +17,7 @@
 
 **code-buddy** is a custom, low-power firmware and desktop plugin platform designed for the **Zectrix Note 4** (`ESP32-S3` + 4.2" `400×300` monochrome `SSD2683` e-paper display). It turns your e-paper desk device into a customizable developer companion with hot-swappable single-file desktop plugins (`.n4p`), a permanent real-time terminal / system-monitor Minus-One screen, resilient background network synchronization, and voice chimes.
 
-> **Companion CLI Coming Soon**: A Rust-based companion CLI will be added as a subproject in this repository to stream live logs/text to the Minus-One screen and push/replace `.n4p` desktop plugins over USB/Wi-Fi.
+> **Companion CLI Included**: See [`cli/`](./cli/README.md) for the cross-platform Rust CLI (`code-buddy`) supporting BLE, Wi-Fi (mDNS + HTTP/WebSocket), and USB-Serial/JTAG to stream logs/text to the Minus-One screen, manage `.n4p` desktop plugins, configure Wi-Fi/location, and back up firmware.
 
 ---
 
@@ -64,10 +64,12 @@ code-buddy/
 │   │   ├── note4_ui/                      # 1bpp canvas, fonts, lunar calendar, status bar, Minus-One, Settings
 │   │   ├── note4_net/                     # Wi-Fi manager, SNTP/HTTPS time sync, weather/quote & sync manager
 │   │   ├── note4_plugins/                 # .n4p binary format, declarative runtime & transactional manager
+│   │   ├── note4_cli/                     # USB @CB1:, Wi-Fi HTTP/WS + mDNS, BLE GATT RPC server
 │   │   └── esp_codec_dev/                 # Vendored ES8311 codec driver dependency
 │   └── tools/
 │       ├── generate_ui_assets.py          # Bitmap font & weather icon generator
 │       └── generate_voice_assets.py       # Hourly voice IMA-ADPCM asset generator
+├── cli/                                   # Companion Rust CLI (macOS & Windows, BLE/Wi-Fi/USB)
 ├── plugins/                               # Standalone desktop plugin workspace
 │   ├── README.md                          # Plugin authoring, packaging & rollback guide
 │   ├── desktop1_weather/                  # Default Desktop 1 plugin source (manifest.json)
@@ -180,7 +182,7 @@ See [plugins/README.md](./plugins/README.md) for the complete schema, supported 
 - [x] Unified resilient network sync (`SNTP` + weather + online quotes + 3-attempt backoff)
 - [x] Permanent Minus-One Screen (system gauges + UTF-8 live text stream viewer)
 - [x] Single-file `.n4p` desktop plugin runtime & transactional rollback manager
-- [ ] Companion Rust CLI subproject (push/replace `.n4p` plugins, live log/WebSocket/HTTP text streaming, device diagnostics)
+- [x] Companion Rust CLI subproject (push/replace `.n4p` plugins, live log/WebSocket/HTTP text streaming, device diagnostics over BLE/Wi-Fi/USB)
 - [ ] Additional community desktop plugins (Pomodoro, GitHub/CI monitor, Calendar/Todo)
 - [ ] Over-the-Air (OTA) firmware updates
 

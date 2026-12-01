@@ -5,24 +5,25 @@
 Note4PageManager::Note4PageManager(zectrix_epd_handle_t epd) : epd_(epd) {}
 
 bool Note4PageManager::ShowMinusOne() {
-    if (minus_one_page_ == nullptr || showing_minus_one_) {
+    if (minus_one_page_ == nullptr ||
+        showing_minus_one_.load(std::memory_order_acquire)) {
         return false;
     }
-    showing_minus_one_ = true;
+    showing_minus_one_.store(true, std::memory_order_release);
     return true;
 }
 
 bool Note4PageManager::ExitMinusOne() {
-    if (!showing_minus_one_) {
+    if (!showing_minus_one_.load(std::memory_order_acquire)) {
         return false;
     }
-    showing_minus_one_ = false;
+    showing_minus_one_.store(false, std::memory_order_release);
     return true;
 }
 
 void Note4PageManager::ClearPages() {
     pages_.clear();
-    active_index_ = 0;
+    active_index_.store(0, std::memory_order_release);
 }
 
 void Note4PageManager::RegisterPage(Note4Page* page) {
@@ -42,45 +43,19 @@ Note4Page* Note4PageManager::ActivePage() const {
     if (IsShowingMinusOne()) {
         return minus_one_page_;
     }
-    if (pages_.empty() || active_index_ >= pages_.size()) {
+    const size_t idx = active_index_.load(std::memory_order_acquire);
+    if (pages_.empty() || idx >= pages_.size()) {
         return nullptr;
     }
-    return pages_[active_index_];
+    return pages_[idx];
 }
 
 bool Note4PageManager::SetActiveIndex(size_t index) {
     if (index >= pages_.size()) {
         return false;
     }
-    showing_minus_one_ = false;
-    active_index_ = index;
-    return true;
-}
-
-bool Note4PageManager::NextPage() {
-    if (showing_minus_one_) {
-        showing_minus_one_ = false;
-        return !pages_.empty();
-    }
-    if (pages_.size() <= 1) {
-        return false;
-    }
-    active_index_ = (active_index_ + 1) % pages_.size();
-    return true;
-}
-
-bool Note4PageManager::PrevPage() {
-    if (showing_minus_one_) {
-        return false;
-    }
-    if (active_index_ == 0 && minus_one_page_ != nullptr) {
-        showing_minus_one_ = true;
-        return true;
-    }
-    if (pages_.size() <= 1) {
-        return false;
-    }
-    active_index_ = (active_index_ + pages_.size() - 1) % pages_.size();
+    showing_minus_one_.store(false, std::memory_order_release);
+    active_index_.store(index, std::memory_order_release);
     return true;
 }
 
@@ -89,7 +64,8 @@ void Note4PageManager::PrepareStatusBarMetadata(StatusBarState* status) const {
         status->current_page = 0;
         status->page_count = 0;  // Hide desktop dots on system Minus-One Screen
     } else {
-        status->current_page = static_cast<uint8_t>(active_index_);
+        status->current_page =
+            static_cast<uint8_t>(active_index_.load(std::memory_order_acquire));
         status->page_count = static_cast<uint8_t>(pages_.size());
     }
     if (status->left_label == nullptr && ActivePage() != nullptr) {
@@ -149,6 +125,10 @@ esp_err_t Note4PageManager::RenderPartial(StatusBarState status) {
 
     if (err == ESP_OK) {
         ++partial_count_;
+    } else {
+        // EPD invalidates its shadow baseline on partial error; force full refresh next time.
+        has_base_frame_ = false;
+        partial_count_ = 0;
     }
     return err;
 }
@@ -179,6 +159,10 @@ esp_err_t Note4PageManager::RefreshStatusBarPartial(StatusBarState status) {
                                                patch.size());
     }
     zectrix_epd_power_off(epd_);
+    if (err != ESP_OK) {
+        has_base_frame_ = false;
+        partial_count_ = 0;
+    }
     return err;
 }
 

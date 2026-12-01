@@ -33,8 +33,7 @@ struct Note4Config {
     bool global_bold = false;       // 全局粗体
     uint8_t default_page = kDefaultPageIndex;   // 默认主页
     bool show_lunar = true;         // 显示农历
-    uint8_t standby_page = 0;       // 待机页面 (0=跟随默认主页, 1+=指定桌面)
-    uint32_t visible_pages_mask = 0x01;  // 可见页面位掩码 (bit 0 = 桌面 1)
+    uint32_t visible_pages_mask = 0xFFU;  // 可见页面位掩码 (bit i = 桌面 i+1)
     uint16_t switch_interval_min = 0;    // 切换间隔 (0=关闭, 5/15/30/60 分钟)
 
     // 3. 时间天气 (Time & Weather)

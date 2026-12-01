@@ -43,7 +43,6 @@ public:
     void FillRoundRect(int x, int y, int width, int height, int radius,
                        bool black = true);
     void Circle(int cx, int cy, int radius, bool black = true);
-    void FillCircle(int cx, int cy, int radius, bool black = true);
 
     // Draw a 1bpp bitmap stored as one uint32_t per row, where bit (width-1-col)
     // corresponds to pixel (x + col).
@@ -63,16 +62,9 @@ public:
     void TextUtf8Centered(int center_x, int y, const char* utf8,
                           const Note4BitmapFont& font, bool black = true,
                           int letter_spacing = 0);
+    int MeasureCodepoint(uint32_t codepoint, const Note4BitmapFont& font) const;
     int MeasureUtf8(const char* utf8, const Note4BitmapFont& font,
                     int letter_spacing = 0) const;
-
-    void Text(int x, int y, const char* text, int scale = 1,
-              bool inverted = false);
-    void TextRight(int right_x, int y, const char* text, int scale = 1,
-                   bool inverted = false);
-    void TextCentered(int center_x, int y, const char* text, int scale = 1,
-                      bool inverted = false);
-    int TextWidth(const char* text, int scale = 1) const;
 
     // Pack a rectangular region into a tightly packed MSB-first 1bpp buffer
     // suitable for zectrix_epd_refresh_partial_1bpp().

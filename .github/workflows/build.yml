@@ -1,0 +1,171 @@
+name: Build Firmware & CLI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  firmware:
+    name: Firmware (ESP32-S3 / ESP-IDF v5.5)
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:v5.5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure git safe.directory
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Build ESP32-S3 firmware
+        shell: bash
+        run: |
+          set -euo pipefail
+          source /opt/esp/idf/export.sh
+          cd firmware
+          idf.py set-target esp32s3
+          idf.py build
+
+      - name: Package firmware binaries & merged image
+        shell: bash
+        run: |
+          set -euo pipefail
+          source /opt/esp/idf/export.sh
+          mkdir -p dist/firmware
+          cp firmware/build/zectrix_note4_dashboard.bin dist/firmware/
+          cp firmware/build/bootloader/bootloader.bin dist/firmware/
+          cp firmware/build/partition_table/partition-table.bin dist/firmware/
+          cp firmware/build/ota_data_initial.bin dist/firmware/
+          cp firmware/build/flash_args dist/firmware/
+
+          # Generate a single merged image flashable at offset 0x0
+          (
+            cd firmware/build
+            python -m esptool --chip esp32s3 merge_bin \
+              -o "$GITHUB_WORKSPACE/dist/firmware/code-buddy-esp32s3-merged.bin" \
+              @flash_args
+          )
+
+          (
+            cd dist/firmware
+            sha256sum *.bin > firmware-esp32s3.sha256
+          )
+          ls -lh dist/firmware
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-esp32s3
+          path: dist/firmware/
+          if-no-files-found: error
+
+  cli:
+    name: CLI (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS arm64
+            os: macos-14
+            target: aarch64-apple-darwin
+            artifact: code-buddy-macos-arm64
+            run_tests: true
+            archive: tar.gz
+          - name: macOS x86_64
+            os: macos-14
+            target: x86_64-apple-darwin
+            artifact: code-buddy-macos-x86_64
+            run_tests: false
+            archive: tar.gz
+          - name: Windows x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: code-buddy-windows-x86_64
+            run_tests: true
+            archive: zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: cli
+          key: ${{ matrix.target }}
+
+      - name: Run CLI tests
+        if: matrix.run_tests
+        working-directory: cli
+        run: cargo test --locked --target ${{ matrix.target }}
+
+      - name: Build CLI release binary
+        working-directory: cli
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package CLI archive (macOS)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/cli
+          BIN="cli/target/${{ matrix.target }}/release/code-buddy"
+          chmod +x "$BIN"
+          tar -czf "dist/cli/${{ matrix.artifact }}.tar.gz" -C "$(dirname "$BIN")" code-buddy
+          (
+            cd dist/cli
+            shasum -a 256 "${{ matrix.artifact }}.tar.gz" > "${{ matrix.artifact }}.tar.gz.sha256"
+          )
+
+      - name: Package CLI archive (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/cli | Out-Null
+          $bin = "cli/target/${{ matrix.target }}/release/code-buddy.exe"
+          $zip = "dist/cli/${{ matrix.artifact }}.zip"
+          Compress-Archive -Path $bin -DestinationPath $zip -Force
+          $hash = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  ${{ matrix.artifact }}.zip" | Out-File -FilePath "$zip.sha256" -Encoding ascii
+
+      - name: Upload CLI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/cli/
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [firmware, cli]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" release-assets/* \
+            --title "code-buddy ${GITHUB_REF_NAME}" \
+            --generate-notes

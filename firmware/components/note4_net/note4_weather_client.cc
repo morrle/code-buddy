@@ -1,5 +1,6 @@
 #include "note4_weather_client.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -7,9 +8,9 @@
 #include <string>
 
 #include "cJSON.h"
-#include "esp_crt_bundle.h"
-#include "esp_http_client.h"
 #include "esp_log.h"
+#include "esp_timer.h"
+#include "note4_http.h"
 #include "note4_lunar.h"
 #include "nvs.h"
 
@@ -19,55 +20,22 @@ namespace {
 
 constexpr char kTag[] = "note4_weather";
 constexpr char kCacheNamespace[] = "note4_wth";
-constexpr char kCacheKey[] = "snap_v1";
+constexpr char kCacheKey[] = "snap_v2";
+constexpr uint32_t kCacheMagic = 0x4E345754U;  // "N4WT"
+constexpr uint16_t kCacheVersion = 1;
 constexpr size_t kMaxHttpBody = 16384;
 
-esp_err_t HttpGetJson(const char* url, std::string* out_body, int timeout_ms) {
-    if (url == nullptr || out_body == nullptr) {
-        return ESP_ERR_INVALID_ARG;
-    }
-    out_body->clear();
-
-    esp_http_client_config_t cfg = {};
-    cfg.url = url;
-    cfg.timeout_ms = timeout_ms > 0 ? timeout_ms : 10000;
-    cfg.crt_bundle_attach = esp_crt_bundle_attach;
-    cfg.buffer_size = 2048;
-    cfg.buffer_size_tx = 1024;
-    cfg.event_handler = [](esp_http_client_event_t* evt) -> esp_err_t {
-        if (evt->event_id == HTTP_EVENT_ON_DATA && evt->user_data != nullptr &&
-            evt->data != nullptr && evt->data_len > 0) {
-            auto* body = static_cast<std::string*>(evt->user_data);
-            if (body->size() + static_cast<size_t>(evt->data_len) <= kMaxHttpBody) {
-                body->append(static_cast<const char*>(evt->data),
-                             static_cast<size_t>(evt->data_len));
-            }
-        }
-        return ESP_OK;
-    };
-    cfg.user_data = out_body;
-
-    esp_http_client_handle_t client = esp_http_client_init(&cfg);
-    if (client == nullptr) {
-        return ESP_ERR_NO_MEM;
-    }
-
-    esp_err_t err = esp_http_client_perform(client);
-    const int status = esp_http_client_get_status_code(client);
-    esp_http_client_cleanup(client);
-
-    if (err != ESP_OK) {
-        ESP_LOGW(kTag, "HTTP GET failed (%s): %s", url, esp_err_to_name(err));
-        return err;
-    }
-    if (status != 200) {
-        ESP_LOGW(kTag, "HTTP GET unexpected status %d for %s", status, url);
-        return ESP_FAIL;
-    }
-    return ESP_OK;
-}
+struct CachedWeatherBlob {
+    uint32_t magic = kCacheMagic;
+    uint16_t version = kCacheVersion;
+    uint16_t payload_size = sizeof(Note4WeatherSnapshot);
+    Note4WeatherSnapshot snapshot = {};
+};
 
 int WeekdayFromYmd(int year, int month, int day) {
+    if (month < 1 || month > 12 || day < 1 || day > 31) {
+        return 0;
+    }
     // Sakamoto's algorithm: returns 0=Sunday .. 6=Saturday.
     static constexpr int kOffsets[12] = {0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4};
     if (month < 3) {
@@ -187,6 +155,10 @@ esp_err_t FetchOpenMeteo(double latitude, double longitude,
         return ESP_ERR_INVALID_ARG;
     }
 
+    const int total_budget_ms = timeout_ms > 0 ? timeout_ms : 10000;
+    const int64_t deadline_us =
+        esp_timer_get_time() + static_cast<int64_t>(total_budget_ms) * 1000LL;
+
     char forecast_url[320] = {};
     std::snprintf(
         forecast_url, sizeof(forecast_url),
@@ -198,7 +170,8 @@ esp_err_t FetchOpenMeteo(double latitude, double longitude,
         latitude, longitude);
 
     std::string body;
-    esp_err_t err = HttpGetJson(forecast_url, &body, timeout_ms);
+    esp_err_t err =
+        note4_http::Get(forecast_url, &body, total_budget_ms, kMaxHttpBody);
     if (err != ESP_OK) {
         return err;
     }
@@ -208,18 +181,25 @@ esp_err_t FetchOpenMeteo(double latitude, double longitude,
         return ESP_ERR_INVALID_RESPONSE;
     }
 
-    char aqi_url[256] = {};
-    std::snprintf(
-        aqi_url, sizeof(aqi_url),
-        "https://air-quality-api.open-meteo.com/v1/air-quality?"
-        "latitude=%.4f&longitude=%.4f&current=us_aqi,european_aqi",
-        latitude, longitude);
+    const int remaining_ms = static_cast<int>(
+        (deadline_us - esp_timer_get_time()) / 1000LL);
+    if (remaining_ms >= 1000) {
+        char aqi_url[256] = {};
+        std::snprintf(
+            aqi_url, sizeof(aqi_url),
+            "https://air-quality-api.open-meteo.com/v1/air-quality?"
+            "latitude=%.4f&longitude=%.4f&current=us_aqi,european_aqi",
+            latitude, longitude);
 
-    std::string aqi_body;
-    if (HttpGetJson(aqi_url, &aqi_body, timeout_ms) == ESP_OK) {
-        ParseAirQualityJson(aqi_body, &fresh);
+        std::string aqi_body;
+        if (note4_http::Get(aqi_url, &aqi_body, remaining_ms, kMaxHttpBody) ==
+            ESP_OK) {
+            ParseAirQualityJson(aqi_body, &fresh);
+        } else {
+            ESP_LOGW(kTag, "AQI request failed; keeping previous AQI value");
+        }
     } else {
-        ESP_LOGW(kTag, "AQI request failed; keeping previous AQI value");
+        ESP_LOGW(kTag, "skipping AQI request (budget exhausted); keeping previous AQI");
     }
 
     fresh.valid = true;
@@ -238,7 +218,9 @@ esp_err_t SaveCache(const Note4WeatherSnapshot& snapshot) {
     if (err != ESP_OK) {
         return err;
     }
-    err = nvs_set_blob(handle, kCacheKey, &snapshot, sizeof(snapshot));
+    CachedWeatherBlob blob;
+    blob.snapshot = snapshot;
+    err = nvs_set_blob(handle, kCacheKey, &blob, sizeof(blob));
     if (err == ESP_OK) {
         err = nvs_commit(handle);
     }
@@ -255,12 +237,15 @@ esp_err_t LoadCache(Note4WeatherSnapshot* out_snapshot) {
     if (err != ESP_OK) {
         return err;
     }
-    size_t len = sizeof(Note4WeatherSnapshot);
-    Note4WeatherSnapshot cached = {};
-    err = nvs_get_blob(handle, kCacheKey, &cached, &len);
+    size_t len = sizeof(CachedWeatherBlob);
+    CachedWeatherBlob blob = {};
+    err = nvs_get_blob(handle, kCacheKey, &blob, &len);
     nvs_close(handle);
-    if (err == ESP_OK && len == sizeof(Note4WeatherSnapshot) && cached.valid) {
-        *out_snapshot = cached;
+    if (err == ESP_OK && len == sizeof(CachedWeatherBlob) &&
+        blob.magic == kCacheMagic && blob.version == kCacheVersion &&
+        blob.payload_size == sizeof(Note4WeatherSnapshot) &&
+        blob.snapshot.valid) {
+        *out_snapshot = blob.snapshot;
         return ESP_OK;
     }
     return ESP_ERR_NOT_FOUND;

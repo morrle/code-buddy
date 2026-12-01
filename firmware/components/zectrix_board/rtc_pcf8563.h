@@ -1,5 +1,5 @@
-#ifndef ZECTRIX_RTC_PCF8563_H
-#define ZECTRIX_RTC_PCF8563_H
+#ifndef ZECTRIX_RTC_PCF8563_H_
+#define ZECTRIX_RTC_PCF8563_H_
 
 #include <driver/gpio.h>
 #include <driver/i2c_master.h>
@@ -42,4 +42,4 @@ private:
     std::atomic<bool> interrupt_pending_{false};
 };
 
-#endif // ZECTRIX_RTC_PCF8563_H
+#endif  // ZECTRIX_RTC_PCF8563_H_

@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 
 #include "note4_data_types.h"
 #include "note4_font.h"
@@ -11,9 +12,9 @@
 #include "weather_icons.h"
 
 #ifndef NOTE4_PLUGIN_HOST_BUILD
-#include "esp_crt_bundle.h"
-#include "esp_http_client.h"
 #include "esp_log.h"
+#include "esp_timer.h"
+#include "note4_http.h"
 #include "note4_quote_client.h"
 #include "note4_weather_client.h"
 #endif
@@ -23,6 +24,7 @@ namespace {
 #ifndef NOTE4_PLUGIN_HOST_BUILD
 constexpr char kTag[] = "note4_plugin";
 #endif
+constexpr int kMaxLayoutDepth = 8;
 
 WeatherIconId WmoToIcon(int code) {
     if (code == 0 || code == 1) return WeatherIconId::kSunny;
@@ -119,8 +121,12 @@ const cJSON* ResolveJsonPath(const cJSON* root, const std::string& path) {
             (dot == std::string::npos) ? path.substr(pos)
                                        : path.substr(pos, dot - pos);
         if (cJSON_IsArray(cur)) {
-            int idx = std::atoi(token.c_str());
-            cur = cJSON_GetArrayItem(cur, idx);
+            char* end_ptr = nullptr;
+            const long idx = std::strtol(token.c_str(), &end_ptr, 10);
+            if (end_ptr == token.c_str() || *end_ptr != '\0' || idx < 0) {
+                return nullptr;
+            }
+            cur = cJSON_GetArrayItem(cur, static_cast<int>(idx));
         } else if (cJSON_IsObject(cur)) {
             cur = cJSON_GetObjectItem(cur, token.c_str());
         } else {
@@ -152,6 +158,7 @@ void Note4DesktopPlugin::Reset() {
     data_sources_.clear();
     assets_.clear();
     vars_.clear();
+    last_weather_ = {};
 }
 
 esp_err_t Note4DesktopPlugin::LoadFromPackage(const uint8_t* pkg_data,
@@ -178,7 +185,7 @@ esp_err_t Note4DesktopPlugin::LoadFromPackage(const uint8_t* pkg_data,
         SetError(out_error, "plugin requires newer firmware API version");
         return ESP_ERR_NOT_SUPPORTED;
     }
-    if (sizeof(hdr) + hdr.payload_size != pkg_len) {
+    if (hdr.payload_size != pkg_len - sizeof(hdr)) {
         SetError(out_error, "package payload length mismatch");
         return ESP_ERR_INVALID_SIZE;
     }
@@ -234,7 +241,15 @@ esp_err_t Note4DesktopPlugin::LoadFromPackage(const uint8_t* pkg_data,
         note4_plugin::AssetEntry ent = {};
         std::memcpy(&ent, table_ptr + i * sizeof(ent), sizeof(ent));
         if (ent.width == 0 || ent.height == 0 || ent.width > 256 ||
-            ent.height > 256 || ent.offset + ent.byte_len > blob_avail) {
+            ent.height > 256) {
+            cJSON_Delete(root);
+            SetError(out_error, "embedded asset dimensions out of bounds");
+            return ESP_ERR_INVALID_SIZE;
+        }
+        const size_t min_bitmap_bytes =
+            static_cast<size_t>((ent.width + 7U) / 8U) * ent.height;
+        if (ent.byte_len < min_bitmap_bytes || ent.offset > blob_avail ||
+            ent.byte_len > blob_avail - ent.offset) {
             cJSON_Delete(root);
             SetError(out_error, "embedded asset out of bounds");
             return ESP_ERR_INVALID_SIZE;
@@ -320,10 +335,15 @@ esp_err_t Note4DesktopPlugin::LoadFromPackage(const uint8_t* pkg_data,
         }
     }
 
-    // Sandbox dry-run render onto a scratch canvas to verify layout safety!
-    Note4Canvas scratch;
-    scratch.Clear(true);
-    Render(scratch, {0, 28, Note4Canvas::kWidth, Note4Canvas::kHeight - 28});
+    // Sandbox dry-run render onto a heap-allocated scratch canvas (15 KB) to
+    // verify layout safety without risking FreeRTOS task stack overflow!
+    auto scratch = std::make_unique<Note4Canvas>();
+    if (!scratch) {
+        SetError(out_error, "out of memory for dry-run canvas");
+        return ESP_ERR_NO_MEM;
+    }
+    scratch->Clear(true);
+    Render(*scratch, {0, 28, Note4Canvas::kWidth, Note4Canvas::kHeight - 28});
 
     return ESP_OK;
 }
@@ -375,6 +395,7 @@ void Note4DesktopPlugin::RestoreCachedData() {
         if (ds.type == "open_meteo_weather") {
             Note4WeatherSnapshot w;
             if (note4_weather::LoadCache(&w) == ESP_OK) {
+                last_weather_ = w;
                 ApplyWeatherSnapshotLocked(w);
             }
         } else if (ds.type == "online_quote") {
@@ -391,7 +412,11 @@ bool Note4DesktopPlugin::ShouldSync(const Note4Config& config) const {
     if (data_sources_.empty()) {
         return false;
     }
-    return (config.visible_pages_mask & (1U << slot_index_)) != 0;
+    const size_t idx = slot_index_.load(std::memory_order_acquire);
+    if (idx >= 32) {
+        return false;
+    }
+    return (config.visible_pages_mask & (1U << idx)) != 0;
 }
 
 esp_err_t Note4DesktopPlugin::SyncGenericHttpJson(const DataSourceDef& ds,
@@ -414,36 +439,13 @@ esp_err_t Note4DesktopPlugin::SyncGenericHttpJson(const DataSourceDef& ds,
     cfg_vars["config.lon"] = lon_s;
     cfg_vars["config.location"] = config.location_name;
 
-    const std::string resolved_url = ExpandTemplate(ds.url.c_str(), cfg_vars);
+    const std::string resolved_url = ExpandTemplate(ds.url, cfg_vars);
 
     std::string body;
-    esp_http_client_config_t http_cfg = {};
-    http_cfg.url = resolved_url.c_str();
-    http_cfg.timeout_ms = timeout_ms > 0 ? timeout_ms : 10000;
-    http_cfg.crt_bundle_attach = esp_crt_bundle_attach;
-    http_cfg.buffer_size = 2048;
-    http_cfg.user_data = &body;
-    http_cfg.event_handler = [](esp_http_client_event_t* evt) -> esp_err_t {
-        if (evt->event_id == HTTP_EVENT_ON_DATA && evt->user_data != nullptr &&
-            evt->data != nullptr && evt->data_len > 0) {
-            auto* dst = static_cast<std::string*>(evt->user_data);
-            if (dst->size() + static_cast<size_t>(evt->data_len) <= 16384) {
-                dst->append(static_cast<const char*>(evt->data),
-                            static_cast<size_t>(evt->data_len));
-            }
-        }
-        return ESP_OK;
-    };
-
-    esp_http_client_handle_t client = esp_http_client_init(&http_cfg);
-    if (client == nullptr) {
-        return ESP_ERR_NO_MEM;
-    }
-    esp_err_t err = esp_http_client_perform(client);
-    const int status = esp_http_client_get_status_code(client);
-    esp_http_client_cleanup(client);
-    if (err != ESP_OK || status != 200) {
-        return (err != ESP_OK) ? err : ESP_FAIL;
+    const esp_err_t err =
+        note4_http::Get(resolved_url.c_str(), &body, timeout_ms, 16384);
+    if (err != ESP_OK) {
+        return err;
     }
 
     cJSON* root = cJSON_Parse(body.c_str());
@@ -479,27 +481,43 @@ esp_err_t Note4DesktopPlugin::Sync(const Note4Config& config, int timeout_ms) {
     return ESP_OK;
 #else
     esp_err_t overall = ESP_OK;
+    const int total_budget_ms = timeout_ms > 0 ? timeout_ms : 10000;
+    const int64_t deadline_us =
+        esp_timer_get_time() + static_cast<int64_t>(total_budget_ms) * 1000LL;
     for (const DataSourceDef& ds : data_sources_) {
+        const int remaining_ms = static_cast<int>(
+            (deadline_us - esp_timer_get_time()) / 1000LL);
+        if (remaining_ms < 500) {
+            ESP_LOGW(kTag, "plugin '%s' sync budget exhausted before '%s'",
+                     id_.c_str(), ds.type.c_str());
+            overall = ESP_ERR_TIMEOUT;
+            break;
+        }
         esp_err_t err = ESP_OK;
         if (ds.type == "open_meteo_weather") {
             Note4WeatherSnapshot w;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                w = last_weather_;
+            }
             err = note4_weather::FetchOpenMeteo(
-                config.latitude, config.longitude, &w, timeout_ms);
+                config.latitude, config.longitude, &w, remaining_ms);
             if (err == ESP_OK) {
                 note4_weather::SaveCache(w);
                 std::lock_guard<std::mutex> lock(mutex_);
+                last_weather_ = w;
                 ApplyWeatherSnapshotLocked(w);
             }
         } else if (ds.type == "online_quote") {
             Note4QuoteSnapshot q;
-            err = note4_quote::FetchOnlineQuote(&q, timeout_ms);
+            err = note4_quote::FetchOnlineQuote(&q, remaining_ms);
             if (err == ESP_OK) {
                 note4_quote::SaveCache(q);
                 std::lock_guard<std::mutex> lock(mutex_);
                 ApplyQuoteSnapshotLocked(q);
             }
         } else if (ds.type == "http_json") {
-            err = SyncGenericHttpJson(ds, config, timeout_ms);
+            err = SyncGenericHttpJson(ds, config, remaining_ms);
         } else {
             ESP_LOGW(kTag, "unknown data source type '%s' in plugin '%s'",
                      ds.type.c_str(), id_.c_str());
@@ -552,34 +570,41 @@ void Note4DesktopPlugin::BuildLiveVarsLocked(
             : Note4Config::kDefaultLocationName;
     (*out)["config.show_lunar"] = host_ctx_.config.show_lunar ? "1" : "0";
 
-    (*out)["battery.percent"] = std::to_string(host_ctx_.power.battery_percent);
+    const uint8_t bat_pct = host_ctx_.power.charge.full
+                                ? 100U
+                                : host_ctx_.power.battery_percent;
+    (*out)["battery.percent"] = std::to_string(bat_pct);
     (*out)["battery.mv"] = std::to_string(host_ctx_.power.battery_mv);
 }
 
 std::string Note4DesktopPlugin::ExpandTemplate(
-    const char* tmpl, const std::map<std::string, std::string>& vars) const {
-    if (tmpl == nullptr) return {};
-    std::string s(tmpl);
+    std::string_view tmpl, const std::map<std::string, std::string>& vars) const {
+    if (tmpl.empty()) return {};
+    constexpr size_t kMaxExpandedBytes = 2048;
     std::string out;
-    out.reserve(s.size() + 16);
+    out.reserve(std::min<size_t>(tmpl.size() + 16, kMaxExpandedBytes));
 
     size_t pos = 0;
-    while (pos < s.size()) {
-        const size_t open = s.find("{{", pos);
-        if (open == std::string::npos) {
-            out.append(s, pos, s.size() - pos);
+    while (pos < tmpl.size() && out.size() < kMaxExpandedBytes) {
+        const size_t open = tmpl.find("{{", pos);
+        if (open == std::string_view::npos) {
+            out.append(tmpl.substr(pos, std::min(tmpl.size() - pos,
+                                                 kMaxExpandedBytes - out.size())));
             break;
         }
-        out.append(s, pos, open - pos);
-        const size_t close = s.find("}}", open + 2);
-        if (close == std::string::npos) {
-            out.append(s, open, s.size() - open);
+        out.append(tmpl.substr(pos, std::min(open - pos,
+                                             kMaxExpandedBytes - out.size())));
+        const size_t close = tmpl.find("}}", open + 2);
+        if (close == std::string_view::npos) {
+            out.append(tmpl.substr(open, std::min(tmpl.size() - open,
+                                                  kMaxExpandedBytes - out.size())));
             break;
         }
-        const std::string key = s.substr(open + 2, close - (open + 2));
+        const std::string key(tmpl.substr(open + 2, close - (open + 2)));
         auto it = vars.find(key);
-        if (it != vars.end()) {
-            out.append(it->second);
+        if (it != vars.end() && out.size() < kMaxExpandedBytes) {
+            const size_t avail = kMaxExpandedBytes - out.size();
+            out.append(it->second.data(), std::min(it->second.size(), avail));
         }
         pos = close + 2;
     }
@@ -612,25 +637,25 @@ void Note4DesktopPlugin::Render(Note4Canvas& canvas, const Note4Rect& rect) {
     }
     std::map<std::string, std::string> live_vars;
     BuildLiveVarsLocked(&live_vars);
-    ExecuteLayoutArray(canvas, rect, layout_array_, live_vars);
+    ExecuteLayoutArray(canvas, rect, layout_array_, live_vars, 0);
 }
 
 void Note4DesktopPlugin::ExecuteLayoutArray(
     Note4Canvas& canvas, const Note4Rect& rect, const cJSON* array,
-    const std::map<std::string, std::string>& vars) const {
-    if (!cJSON_IsArray(array)) return;
+    const std::map<std::string, std::string>& vars, int depth) const {
+    if (!cJSON_IsArray(array) || depth > kMaxLayoutDepth) return;
     const int n = cJSON_GetArraySize(array);
     for (int i = 0; i < n; ++i) {
         const cJSON* node = cJSON_GetArrayItem(array, i);
         if (cJSON_IsObject(node)) {
-            ExecuteDrawOp(canvas, rect, node, vars);
+            ExecuteDrawOp(canvas, rect, node, vars, depth);
         }
     }
 }
 
 void Note4DesktopPlugin::ExecuteDrawOp(
     Note4Canvas& canvas, const Note4Rect& rect, const cJSON* node,
-    const std::map<std::string, std::string>& vars) const {
+    const std::map<std::string, std::string>& vars, int depth) const {
     const char* op = JsonStr(node, "op", "");
     const int ox = rect.x;
     const int oy = rect.y;
@@ -818,8 +843,26 @@ void Note4DesktopPlugin::ExecuteDrawOp(
         const bool cond = (it != vars.end()) && IsTruthy(it->second);
         const cJSON* branch = cJSON_GetObjectItem(
             node, cond ? "children" : "else_children");
-        if (branch != nullptr) {
-            ExecuteLayoutArray(canvas, rect, branch, vars);
+        if (branch != nullptr && depth < kMaxLayoutDepth) {
+            ExecuteLayoutArray(canvas, rect, branch, vars, depth + 1);
         }
     }
+}
+
+bool Note4DesktopPlugin::HasDataSourceType(const char* type) const {
+    if (type == nullptr || type[0] == '\0') {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const auto& ds : data_sources_) {
+        if (ds.type == type) {
+            return true;
+        }
+    }
+    return false;
+}
+
+Note4WeatherSnapshot Note4DesktopPlugin::LastWeather() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return last_weather_;
 }

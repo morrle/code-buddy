@@ -16,7 +16,7 @@
 
 struct Note4DeviceAboutInfo {
     const char* app_name = "Zectrix NOTE4 Dashboard";
-    const char* firmware_version = "v0.3.0";
+    const char* firmware_version = "v0.5.0";
     const char* build_time = __DATE__ " " __TIME__;
     const char* idf_version = "";
     char wifi_mac[24] = {};
@@ -53,9 +53,11 @@ struct Note4SettingsCallbacks {
 
 class Note4SettingsUi {
 public:
-    Note4SettingsUi(ZectrixBoard* board, zectrix_epd_handle_t epd);
+    Note4SettingsUi(ZectrixBoard* board, zectrix_epd_handle_t epd,
+                    Note4Canvas* shared_canvas = nullptr);
 
     void SetEpd(zectrix_epd_handle_t epd) { epd_ = epd; }
+    void SetCanvas(Note4Canvas* shared_canvas) { canvas_ = shared_canvas; }
 
     // Blocking modal loop for Settings.
     // Returns when user exits root Settings via long-press UP (or long-press OK).
@@ -116,7 +118,7 @@ private:
 
     ZectrixBoard* board_ = nullptr;
     zectrix_epd_handle_t epd_ = nullptr;
-    Note4Canvas canvas_;
+    Note4Canvas* canvas_ = nullptr;  // Borrowed from PageManager (saves 15 KB DRAM)
     bool has_base_frame_ = false;
     int partial_count_ = 0;
 };

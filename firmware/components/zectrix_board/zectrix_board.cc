@@ -48,9 +48,10 @@ TickType_t LongPressTicks(ZectrixButton button) {
 }
 
 bool ClickOnPress(ZectrixButton button) {
-    // UP and OK fire click on release so long-press UP (back) and long-press OK
-    // (enter settings) never emit a spurious click before triggering.
-    return button == ZectrixButton::kDown;
+    // All buttons fire click on release so long-press UP (back), long-press OK
+    // (enter settings), and long-press DOWN (shutdown) never emit a spurious click first.
+    (void)button;
+    return false;
 }
 
 }  // namespace
@@ -65,6 +66,12 @@ extern "C" void BoardI2cForcePowerOn() {
 ZectrixBoard::ZectrixBoard() = default;
 
 ZectrixBoard::~ZectrixBoard() {
+    if (button_isr_installed_) {
+        for (const auto& def : kButtons) {
+            gpio_isr_handler_remove(def.gpio);
+        }
+        button_isr_installed_ = false;
+    }
     if (button_task_ != nullptr) {
         vTaskDelete(button_task_);
         button_task_ = nullptr;
@@ -132,7 +139,7 @@ esp_err_t ZectrixBoard::InitPowerAndGpio() {
     inputs.mode = GPIO_MODE_INPUT;
     inputs.pull_up_en = GPIO_PULLUP_ENABLE;
     inputs.pull_down_en = GPIO_PULLDOWN_DISABLE;
-    inputs.intr_type = GPIO_INTR_DISABLE;
+    inputs.intr_type = GPIO_INTR_NEGEDGE;
     return gpio_config(&inputs);
 }
 
@@ -163,6 +170,8 @@ void ZectrixBoard::InitBatteryAdc() {
     channel_config.bitwidth = ADC_BITWIDTH_12;
     if (adc_oneshot_config_channel(adc_handle_, kBatteryAdcChannel,
                                    &channel_config) != ESP_OK) {
+        adc_oneshot_del_unit(adc_handle_);
+        adc_handle_ = nullptr;
         ESP_LOGW(kTag, "battery ADC channel configuration failed");
         return;
     }
@@ -194,6 +203,20 @@ esp_err_t ZectrixBoard::Init() {
         return ESP_ERR_NO_MEM;
     }
 
+    // Attach falling-edge GPIO interrupts so ButtonTask can sleep when idle
+    // instead of polling at 50 Hz continuously.
+    const esp_err_t isr_err = gpio_install_isr_service(0);
+    if (isr_err == ESP_OK || isr_err == ESP_ERR_INVALID_STATE) {
+        bool all_ok = true;
+        for (const auto& def : kButtons) {
+            if (gpio_isr_handler_add(def.gpio, &ZectrixBoard::ButtonIsrHandler,
+                                     this) != ESP_OK) {
+                all_ok = false;
+            }
+        }
+        button_isr_installed_ = all_ok;
+    }
+
     InitBatteryAdc();
     const int64_t now_ms = esp_timer_get_time() / 1000;
     charge_status_.Init(CHARGE_DETECT_GPIO, CHARGE_FULL_GPIO, now_ms);
@@ -217,6 +240,18 @@ esp_err_t ZectrixBoard::Init() {
     return ESP_OK;
 }
 
+void IRAM_ATTR ZectrixBoard::ButtonIsrHandler(void* arg) {
+    auto* self = static_cast<ZectrixBoard*>(arg);
+    if (self == nullptr || self->button_task_ == nullptr) {
+        return;
+    }
+    BaseType_t hp_woken = pdFALSE;
+    vTaskNotifyGiveFromISR(self->button_task_, &hp_woken);
+    if (hp_woken == pdTRUE) {
+        portYIELD_FROM_ISR();
+    }
+}
+
 void ZectrixBoard::ButtonTaskEntry(void* arg) {
     static_cast<ZectrixBoard*>(arg)->ButtonTask();
 }
@@ -234,6 +269,7 @@ void ZectrixBoard::ButtonTask() {
 
     while (true) {
         const TickType_t now = xTaskGetTickCount();
+        bool any_active = false;
         for (size_t i = 0; i < kButtons.size(); ++i) {
             ButtonState& state = states[i];
             const ButtonDefinition& definition = kButtons[i];
@@ -277,8 +313,18 @@ void ZectrixBoard::ButtonTask() {
                     xQueueSend(button_queue_, &event, 0);
                 }
             }
+
+            if (!state.armed || state.stable_level == 0 ||
+                state.sampled_level == 0) {
+                any_active = true;
+            }
         }
-        vTaskDelay(kButtonPoll);
+        if (any_active || !button_isr_installed_) {
+            vTaskDelay(kButtonPoll);
+        } else {
+            // Sleep until any button falling-edge ISR fires (1s safety fallback).
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
+        }
     }
 }
 
@@ -287,16 +333,8 @@ bool ZectrixBoard::WaitButton(ZectrixButtonEvent* event, TickType_t timeout) {
            xQueueReceive(button_queue_, event, timeout) == pdTRUE;
 }
 
-void ZectrixBoard::DrainButtons() {
-    if (button_queue_ == nullptr) {
-        return;
-    }
-    ZectrixButtonEvent event;
-    while (xQueueReceive(button_queue_, &event, 0) == pdTRUE) {
-    }
-}
-
 AudioCodec* ZectrixBoard::PrepareAudio() {
+    std::lock_guard<std::mutex> lock(audio_mutex_);
     if (audio_ == nullptr) {
         audio_ = std::make_unique<Es8311AudioCodec>(
             i2c_bus_, I2C_NUM_0, ZECTRIX_AUDIO_SAMPLE_RATE,
@@ -304,13 +342,24 @@ AudioCodec* ZectrixBoard::PrepareAudio() {
             ZECTRIX_AUDIO_BCLK, ZECTRIX_AUDIO_WS, ZECTRIX_AUDIO_DOUT,
             ZECTRIX_AUDIO_DIN, ZECTRIX_AUDIO_PA, ES8311_CODEC_DEFAULT_ADDR);
     }
-    if (!audio_started_) {
-        audio_->Start();
+    if (!audio_->valid()) {
+        return audio_.get();
+    }
+    audio_started_ = true;
+    return audio_.get();
+}
+
+void ZectrixBoard::ShutdownAudio() {
+    std::lock_guard<std::mutex> lock(audio_mutex_);
+    if (audio_ != nullptr) {
         audio_->EnableInput(false);
         audio_->EnableOutput(false);
-        audio_started_ = true;
+        audio_.reset();
     }
-    return audio_.get();
+    audio_started_ = false;
+    gpio_hold_dis(ZECTRIX_AUDIO_PA);
+    gpio_set_level(ZECTRIX_AUDIO_PA, 0);
+    gpio_hold_en(ZECTRIX_AUDIO_PA);
 }
 
 bool ZectrixBoard::ReadBattery(uint16_t* voltage_mv, uint8_t* percent) {
@@ -339,6 +388,7 @@ bool ZectrixBoard::ReadBattery(uint16_t* voltage_mv, uint8_t* percent) {
 }
 
 ZectrixPowerSnapshot ZectrixBoard::ReadPowerSnapshot() {
+    std::lock_guard<std::mutex> lock(power_mutex_);
     ZectrixPowerSnapshot result;
     result.battery_valid = ReadBattery(&result.battery_mv,
                                        &result.battery_percent);

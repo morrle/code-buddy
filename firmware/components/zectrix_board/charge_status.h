@@ -1,4 +1,5 @@
-#pragma once
+#ifndef ZECTRIX_CHARGE_STATUS_H_
+#define ZECTRIX_CHARGE_STATUS_H_
 
 #include <driver/gpio.h>
 #include <functional>
@@ -65,3 +66,5 @@ private:
     static constexpr uint16_t kTrickleToConstantCurrentMv = 3000;
     static constexpr uint16_t kConstantVoltageEnterMv = 4120;
 };
+
+#endif  // ZECTRIX_CHARGE_STATUS_H_

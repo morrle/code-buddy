@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -64,11 +65,12 @@ public:
                         const std::vector<Note4SyncProvider*>& system_providers);
 
     void SetOnChangedCallback(std::function<void()> cb) {
+        std::lock_guard<std::mutex> lock(mutex_);
         on_changed_ = std::move(cb);
     }
 
-    size_t Count() const { return slots_.size(); }
-    Note4DesktopPlugin* At(size_t index) const;
+    size_t Count() const;
+    std::shared_ptr<Note4DesktopPlugin> At(size_t index) const;
     std::vector<Note4PluginSlotInfo> ListSlots() const;
 
 private:
@@ -78,11 +80,16 @@ private:
     esp_err_t ReadFile(const std::string& path,
                        std::vector<uint8_t>* out) const;
     void RecoverInterruptedBackups();
-    void RefreshSlotIndices();
+    void RefreshSlotIndicesLocked();
+    void NotifyChanged();
 
+    mutable std::mutex mutex_;
     std::string storage_dir_;
     bool mounted_ = false;
-    std::vector<std::unique_ptr<Note4DesktopPlugin>> slots_;
+    std::vector<std::shared_ptr<Note4DesktopPlugin>> slots_;
+    // Keeps plugins currently registered in PageManager/SyncManager alive until
+    // the main thread runs BindToManagers(), preventing cross-thread UAF.
+    std::vector<std::shared_ptr<Note4DesktopPlugin>> bound_slots_;
     Note4PluginHostContext last_ctx_ = {};
     std::function<void()> on_changed_;
 };

@@ -88,22 +88,53 @@ esp_err_t Note4TextStream::PushChunk(const uint8_t* data, size_t len,
     }
     active_stream_ = true;
 
-    for (size_t i = 0; i < len; ++i) {
-        const char ch = static_cast<char>(data[i]);
-        if (ch == '\r') {
+    size_t i = 0;
+    while (i < len) {
+        const uint8_t b = data[i];
+        if (b == '\r') {
+            ++i;
             continue;
         }
-        if (ch == '\n') {
+        if (b == '\n') {
             AppendLineLocked(partial_line_);
             partial_line_.clear();
-        } else if (ch == '\t') {
-            partial_line_.append("  ");
-        } else {
-            partial_line_.push_back(ch);
-            if (partial_line_.size() >= kMaxLineBytes) {
+            ++i;
+            continue;
+        }
+        if (b == '\t') {
+            if (partial_line_.size() + 2 > kMaxLineBytes) {
                 AppendLineLocked(partial_line_);
                 partial_line_.clear();
             }
+            partial_line_.append("  ");
+            ++i;
+            continue;
+        }
+
+        // Advance by complete UTF-8 codepoint so kMaxLineBytes never splits
+        // a multi-byte character across two lines.
+        size_t char_len = 1;
+        if ((b & 0xE0U) == 0xC0U) {
+            char_len = 2;
+        } else if ((b & 0xF0U) == 0xE0U) {
+            char_len = 3;
+        } else if ((b & 0xF8U) == 0xF0U) {
+            char_len = 4;
+        }
+        if (i + char_len > len) {
+            char_len = len - i;
+        }
+
+        if (!partial_line_.empty() &&
+            partial_line_.size() + char_len > kMaxLineBytes) {
+            AppendLineLocked(partial_line_);
+            partial_line_.clear();
+        }
+        partial_line_.append(reinterpret_cast<const char*>(data + i), char_len);
+        i += char_len;
+        if (partial_line_.size() >= kMaxLineBytes) {
+            AppendLineLocked(partial_line_);
+            partial_line_.clear();
         }
     }
 

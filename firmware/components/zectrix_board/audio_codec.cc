@@ -4,13 +4,15 @@
 #include <cstring>
 #include <driver/i2s_common.h>
 
-#define TAG "AudioCodec"
+namespace {
 
-AudioCodec::AudioCodec() {
-}
+constexpr char kTag[] = "AudioCodec";
 
-AudioCodec::~AudioCodec() {
-}
+}  // namespace
+
+AudioCodec::AudioCodec() = default;
+
+AudioCodec::~AudioCodec() = default;
 
 void AudioCodec::OutputData(std::vector<int16_t>& data) {
     Write(data.data(), data.size());
@@ -18,34 +20,37 @@ void AudioCodec::OutputData(std::vector<int16_t>& data) {
 
 bool AudioCodec::InputData(std::vector<int16_t>& data) {
     int samples = Read(data.data(), data.size());
-    if (samples > 0) {
-        return true;
-    }
-    return false;
+    return samples > 0;
 }
 
 void AudioCodec::Start() {
     if (tx_handle_ != nullptr) {
-        ESP_ERROR_CHECK(i2s_channel_enable(tx_handle_));
+        esp_err_t err = i2s_channel_enable(tx_handle_);
+        if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+            ESP_LOGW(kTag, "i2s TX enable failed: %s", esp_err_to_name(err));
+        }
     }
 
     if (rx_handle_ != nullptr) {
-        ESP_ERROR_CHECK(i2s_channel_enable(rx_handle_));
+        esp_err_t err = i2s_channel_enable(rx_handle_);
+        if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+            ESP_LOGW(kTag, "i2s RX enable failed: %s", esp_err_to_name(err));
+        }
     }
 
     EnableInput(true);
     EnableOutput(true);
-    ESP_LOGI(TAG, "Audio codec started");
+    ESP_LOGI(kTag, "Audio codec started");
 }
 
 void AudioCodec::SetOutputVolume(int volume) {
     output_volume_ = volume;
-    ESP_LOGI(TAG, "Set output volume to %d", output_volume_);
+    ESP_LOGI(kTag, "Set output volume to %d", output_volume_);
 }
 
 void AudioCodec::SetInputGain(float gain) {
     input_gain_ = gain;
-    ESP_LOGI(TAG, "Set input gain to %.1f", input_gain_);
+    ESP_LOGI(kTag, "Set input gain to %.1f", input_gain_);
 }
 
 void AudioCodec::EnableInput(bool enable) {
@@ -53,7 +58,7 @@ void AudioCodec::EnableInput(bool enable) {
         return;
     }
     input_enabled_ = enable;
-    ESP_LOGI(TAG, "Set input enable to %s", enable ? "true" : "false");
+    ESP_LOGI(kTag, "Set input enable to %s", enable ? "true" : "false");
 }
 
 void AudioCodec::EnableOutput(bool enable) {
@@ -61,5 +66,5 @@ void AudioCodec::EnableOutput(bool enable) {
         return;
     }
     output_enabled_ = enable;
-    ESP_LOGI(TAG, "Set output enable to %s", enable ? "true" : "false");
+    ESP_LOGI(kTag, "Set output enable to %s", enable ? "true" : "false");
 }

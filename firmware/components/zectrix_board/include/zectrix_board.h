@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 
 #include "charge_status.h"
 #include "driver/i2c_master.h"
@@ -45,10 +46,10 @@ public:
 
     esp_err_t Init();
     bool WaitButton(ZectrixButtonEvent* event, TickType_t timeout);
-    void DrainButtons();
 
     RtcPcf8563* rtc() const { return rtc_.get(); }
     AudioCodec* PrepareAudio();
+    void ShutdownAudio();
     i2c_master_bus_handle_t i2c_bus() const { return i2c_bus_; }
 
     ZectrixPowerSnapshot ReadPowerSnapshot();
@@ -66,6 +67,7 @@ private:
         bool long_sent = false;
     };
 
+    static void ButtonIsrHandler(void* arg);
     static void ButtonTaskEntry(void* arg);
     void ButtonTask();
     esp_err_t InitPowerAndGpio();
@@ -73,11 +75,14 @@ private:
     void InitBatteryAdc();
     bool ReadBattery(uint16_t* voltage_mv, uint8_t* percent);
 
+    mutable std::mutex power_mutex_;
+    mutable std::mutex audio_mutex_;
     i2c_master_bus_handle_t i2c_bus_ = nullptr;
     adc_oneshot_unit_handle_t adc_handle_ = nullptr;
     adc_cali_handle_t adc_cali_ = nullptr;
     QueueHandle_t button_queue_ = nullptr;
     TaskHandle_t button_task_ = nullptr;
+    bool button_isr_installed_ = false;
     std::unique_ptr<RtcPcf8563> rtc_;
     std::unique_ptr<AudioCodec> audio_;
     ChargeStatus charge_status_;

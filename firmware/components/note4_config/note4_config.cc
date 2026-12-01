@@ -66,22 +66,6 @@ void Note4ConfigStore::FillDefaults(Note4Config* config) {
     *config = Note4Config{};
     std::strncpy(config->location_name, Note4Config::kDefaultLocationName,
                  sizeof(config->location_name) - 1);
-    config->latitude = Note4Config::kDefaultLatitude;
-    config->longitude = Note4Config::kDefaultLongitude;
-    config->volume = 70;
-    config->hourly_chime = true;
-    config->global_bold = false;
-    config->default_page = Note4Config::kDefaultPageIndex;
-    config->show_lunar = true;
-    config->standby_page = 0;
-    config->visible_pages_mask = 0x01;
-    config->switch_interval_min = 0;
-    config->use_24h = true;
-    config->standby_network = false;
-    config->wifi_mode = Note4WifiMode::kOnDemand;
-    config->refresh_interval_min = Note4Config::kDefaultRefreshIntervalMin;
-    config->led_enabled = false;
-    config->log_enabled = true;
 }
 
 esp_err_t Note4ConfigStore::Init() {
@@ -134,10 +118,9 @@ esp_err_t Note4ConfigStore::Load(Note4Config* out_config) const {
     LoadBool(handle, "g_bold", &out_config->global_bold);
     LoadU8(handle, "def_page", &out_config->default_page);
     LoadBool(handle, "sh_lunar", &out_config->show_lunar);
-    LoadU8(handle, "stb_page", &out_config->standby_page);
     LoadU32(handle, "vis_mask", &out_config->visible_pages_mask);
     if (out_config->visible_pages_mask == 0) {
-        out_config->visible_pages_mask = 0x01;
+        out_config->visible_pages_mask = 0x01U;
     }
     LoadU16(handle, "sw_int", &out_config->switch_interval_min);
 
@@ -184,7 +167,6 @@ esp_err_t Note4ConfigStore::Save(const Note4Config& config) const {
     set_ok(nvs_set_u8(handle, "g_bold", config.global_bold ? 1 : 0));
     set_ok(nvs_set_u8(handle, "def_page", config.default_page));
     set_ok(nvs_set_u8(handle, "sh_lunar", config.show_lunar ? 1 : 0));
-    set_ok(nvs_set_u8(handle, "stb_page", config.standby_page));
     set_ok(nvs_set_u32(handle, "vis_mask",
                        config.visible_pages_mask ? config.visible_pages_mask : 0x01U));
     set_ok(nvs_set_u16(handle, "sw_int", config.switch_interval_min));

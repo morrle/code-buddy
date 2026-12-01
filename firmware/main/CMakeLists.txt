@@ -11,6 +11,8 @@ idf_component_register(
         note4_net
         note4_audio
         note4_plugins
+        note4_cli
+        esp_pm
         esp_timer
         spi_flash
         app_update

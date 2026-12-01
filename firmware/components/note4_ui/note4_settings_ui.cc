@@ -53,16 +53,17 @@ uint16_t NextValueInCycle(uint16_t current, const uint16_t* table, size_t n) {
 
 }  // namespace
 
-Note4SettingsUi::Note4SettingsUi(ZectrixBoard* board, zectrix_epd_handle_t epd)
-    : board_(board), epd_(epd) {}
+Note4SettingsUi::Note4SettingsUi(ZectrixBoard* board, zectrix_epd_handle_t epd,
+                                 Note4Canvas* shared_canvas)
+    : board_(board), epd_(epd), canvas_(shared_canvas) {}
 
 esp_err_t Note4SettingsUi::PushFull() {
-    if (epd_ == nullptr) {
+    if (epd_ == nullptr || canvas_ == nullptr) {
         return ESP_ERR_INVALID_STATE;
     }
     esp_err_t err = zectrix_epd_power_on(epd_);
     if (err == ESP_OK) {
-        err = zectrix_epd_refresh_full_1bpp(epd_, canvas_.data(), canvas_.size());
+        err = zectrix_epd_refresh_full_1bpp(epd_, canvas_->data(), canvas_->size());
     }
     zectrix_epd_power_off(epd_);
     if (err == ESP_OK) {
@@ -73,14 +74,14 @@ esp_err_t Note4SettingsUi::PushFull() {
 }
 
 esp_err_t Note4SettingsUi::PushPartial(const Note4Rect& rect) {
-    if (epd_ == nullptr) {
+    if (epd_ == nullptr || canvas_ == nullptr) {
         return ESP_ERR_INVALID_STATE;
     }
     if (!has_base_frame_ || partial_count_ >= kMaxPartialBeforeFull) {
         return PushFull();
     }
     std::vector<uint8_t> patch;
-    canvas_.ExtractSubRect(rect, &patch);
+    canvas_->ExtractSubRect(rect, &patch);
     const zectrix_epd_rect_t epd_rect = {rect.x, rect.y, rect.width, rect.height};
     esp_err_t err = zectrix_epd_power_on(epd_);
     if (err == ESP_OK) {
@@ -90,6 +91,9 @@ esp_err_t Note4SettingsUi::PushPartial(const Note4Rect& rect) {
     zectrix_epd_power_off(epd_);
     if (err == ESP_OK) {
         ++partial_count_;
+    } else {
+        has_base_frame_ = false;
+        partial_count_ = 0;
     }
     return err;
 }
@@ -100,13 +104,16 @@ void Note4SettingsUi::DrawMenuScreen(const char* breadcrumb,
                                      const char* footer,
                                      const StatusBarState& status,
                                      bool global_bold) {
-    canvas_.SetGlobalBold(global_bold);
-    canvas_.Clear(true);
+    if (canvas_ == nullptr) {
+        return;
+    }
+    canvas_->SetGlobalBold(global_bold);
+    canvas_->Clear(true);
 
     StatusBarState sb = status;
     sb.page_count = 0;  // Hide page dots in settings for clean breadcrumb
     sb.left_label = breadcrumb;
-    Note4StatusBar::Render(canvas_, sb);
+    Note4StatusBar::Render(*canvas_, sb);
 
     // Scroll window for > 6 rows
     size_t start_idx = 0;
@@ -126,18 +133,18 @@ void Note4SettingsUi::DrawMenuScreen(const char* breadcrumb,
         const int y = kListTop + static_cast<int>(i) * (kRowHeight + kRowGap);
 
         if (active) {
-            canvas_.FillRoundRect(box_x, y, box_w, kRowHeight, 4, true);
+            canvas_->FillRoundRect(box_x, y, box_w, kRowHeight, 4, true);
         } else {
-            canvas_.RoundRect(box_x, y, box_w, kRowHeight, 4, true);
+            canvas_->RoundRect(box_x, y, box_w, kRowHeight, 4, true);
         }
 
         const bool ink_black = !active;
-        canvas_.TextUtf8(box_x + 12, y + 9, rows[idx].label.c_str(),
-                         Note4FontZh14(), ink_black);
+        canvas_->TextUtf8(box_x + 12, y + 9, rows[idx].label.c_str(),
+                          Note4FontZh14(), ink_black);
         if (!rows[idx].value.empty()) {
-            canvas_.TextUtf8Right(box_x + box_w - 12, y + 10,
-                                  rows[idx].value.c_str(), Note4FontZh12(),
-                                  ink_black);
+            canvas_->TextUtf8Right(box_x + box_w - 12, y + 10,
+                                   rows[idx].value.c_str(), Note4FontZh12(),
+                                   ink_black);
         }
     }
 
@@ -147,20 +154,20 @@ void Note4SettingsUi::DrawMenuScreen(const char* breadcrumb,
         const int track_y = kListTop;
         const int track_h =
             kMaxVisibleRows * kRowHeight + (kMaxVisibleRows - 1) * kRowGap;
-        canvas_.VLine(track_x + 2, track_y, track_h, true);
+        canvas_->VLine(track_x + 2, track_y, track_h, true);
         const int thumb_h =
             std::max(24, track_h * kMaxVisibleRows / static_cast<int>(rows.size()));
         const int max_start = static_cast<int>(rows.size()) - kMaxVisibleRows;
         const int thumb_y =
             track_y + (track_h - thumb_h) * static_cast<int>(start_idx) /
                           std::max(1, max_start);
-        canvas_.FillRoundRect(track_x, thumb_y, 5, thumb_h, 2, true);
+        canvas_->FillRoundRect(track_x, thumb_y, 5, thumb_h, 2, true);
     }
 
     // Official-style footer bar
-    canvas_.HLine(0, kFooterTop, Note4Canvas::kWidth, true);
-    canvas_.TextUtf8Centered(Note4Canvas::kWidth / 2, kFooterTop + 6, footer,
-                             Note4FontZh12(), true);
+    canvas_->HLine(0, kFooterTop, Note4Canvas::kWidth, true);
+    canvas_->TextUtf8Centered(Note4Canvas::kWidth / 2, kFooterTop + 6, footer,
+                              Note4FontZh12(), true);
 }
 
 Note4SettingsUi::MenuResult Note4SettingsUi::RunMenuLoop(
@@ -238,28 +245,29 @@ Note4SettingsUi::ConfirmResult Note4SettingsUi::RunConfirmDialog(
     constexpr Note4Rect kBox = {48, 76, 304, 144};
 
     auto draw_dialog = [&]() {
-        canvas_.SetGlobalBold(global_bold);
+        if (canvas_ == nullptr) return;
+        canvas_->SetGlobalBold(global_bold);
         // Subtle 2px drop shadow + crisp double border
-        canvas_.FillRect(kBox.x + 3, kBox.y + 3, kBox.width, kBox.height, true);
-        canvas_.FillRect(kBox.x, kBox.y, kBox.width, kBox.height, false);
-        canvas_.Rect(kBox.x, kBox.y, kBox.width, kBox.height, true);
-        canvas_.Rect(kBox.x + 1, kBox.y + 1, kBox.width - 2, kBox.height - 2,
-                     true);
+        canvas_->FillRect(kBox.x + 3, kBox.y + 3, kBox.width, kBox.height, true);
+        canvas_->FillRect(kBox.x, kBox.y, kBox.width, kBox.height, false);
+        canvas_->Rect(kBox.x, kBox.y, kBox.width, kBox.height, true);
+        canvas_->Rect(kBox.x + 1, kBox.y + 1, kBox.width - 2, kBox.height - 2,
+                      true);
 
         // Inverted header
-        canvas_.FillRect(kBox.x + 2, kBox.y + 2, kBox.width - 4, 28, true);
-        canvas_.TextUtf8Centered(kBox.x + kBox.width / 2, kBox.y + 8, title,
-                                 Note4FontZh14(), false);
+        canvas_->FillRect(kBox.x + 2, kBox.y + 2, kBox.width - 4, 28, true);
+        canvas_->TextUtf8Centered(kBox.x + kBox.width / 2, kBox.y + 8, title,
+                                  Note4FontZh14(), false);
 
         // Prompt text
         if (line2 != nullptr && line2[0] != '\0') {
-            canvas_.TextUtf8Centered(kBox.x + kBox.width / 2, kBox.y + 44,
-                                     line1, Note4FontZh12(), true);
-            canvas_.TextUtf8Centered(kBox.x + kBox.width / 2, kBox.y + 64,
-                                     line2, Note4FontZh12(), true);
+            canvas_->TextUtf8Centered(kBox.x + kBox.width / 2, kBox.y + 44,
+                                      line1, Note4FontZh12(), true);
+            canvas_->TextUtf8Centered(kBox.x + kBox.width / 2, kBox.y + 64,
+                                      line2, Note4FontZh12(), true);
         } else {
-            canvas_.TextUtf8Centered(kBox.x + kBox.width / 2, kBox.y + 54,
-                                     line1, Note4FontZh14(), true);
+            canvas_->TextUtf8Centered(kBox.x + kBox.width / 2, kBox.y + 54,
+                                      line1, Note4FontZh14(), true);
         }
 
         // Two buttons: [ 取消 ] [ 确认 ]
@@ -270,23 +278,23 @@ Note4SettingsUi::ConfirmResult Note4SettingsUi::RunConfirmDialog(
         const int ok_x = kBox.x + kBox.width - 28 - btn_w;
 
         if (!confirm_selected) {
-            canvas_.FillRoundRect(cancel_x, btn_y, btn_w, btn_h, 4, true);
-            canvas_.TextUtf8Centered(cancel_x + btn_w / 2, btn_y + 7, "取消",
-                                     Note4FontZh14(), false);
+            canvas_->FillRoundRect(cancel_x, btn_y, btn_w, btn_h, 4, true);
+            canvas_->TextUtf8Centered(cancel_x + btn_w / 2, btn_y + 7, "取消",
+                                      Note4FontZh14(), false);
         } else {
-            canvas_.RoundRect(cancel_x, btn_y, btn_w, btn_h, 4, true);
-            canvas_.TextUtf8Centered(cancel_x + btn_w / 2, btn_y + 7, "取消",
-                                     Note4FontZh14(), true);
+            canvas_->RoundRect(cancel_x, btn_y, btn_w, btn_h, 4, true);
+            canvas_->TextUtf8Centered(cancel_x + btn_w / 2, btn_y + 7, "取消",
+                                      Note4FontZh14(), true);
         }
 
         if (confirm_selected) {
-            canvas_.FillRoundRect(ok_x, btn_y, btn_w, btn_h, 4, true);
-            canvas_.TextUtf8Centered(ok_x + btn_w / 2, btn_y + 7, "确认",
-                                     Note4FontZh14(), false);
+            canvas_->FillRoundRect(ok_x, btn_y, btn_w, btn_h, 4, true);
+            canvas_->TextUtf8Centered(ok_x + btn_w / 2, btn_y + 7, "确认",
+                                      Note4FontZh14(), false);
         } else {
-            canvas_.RoundRect(ok_x, btn_y, btn_w, btn_h, 4, true);
-            canvas_.TextUtf8Centered(ok_x + btn_w / 2, btn_y + 7, "确认",
-                                     Note4FontZh14(), true);
+            canvas_->RoundRect(ok_x, btn_y, btn_w, btn_h, 4, true);
+            canvas_->TextUtf8Centered(ok_x + btn_w / 2, btn_y + 7, "确认",
+                                      Note4FontZh14(), true);
         }
     };
 
@@ -325,23 +333,26 @@ Note4SettingsUi::ConfirmResult Note4SettingsUi::RunConfirmDialog(
 void Note4SettingsUi::ShowToast(const char* title, const char* message,
                                 const StatusBarState& status, bool global_bold,
                                 bool full_refresh) {
-    canvas_.SetGlobalBold(global_bold);
+    if (canvas_ == nullptr) {
+        return;
+    }
+    canvas_->SetGlobalBold(global_bold);
     StatusBarState sb = status;
     sb.page_count = 0;
     sb.left_label = title;
-    Note4StatusBar::Render(canvas_, sb);
+    Note4StatusBar::Render(*canvas_, sb);
 
     constexpr Note4Rect kBox = {48, 96, 304, 108};
-    canvas_.FillRect(kBox.x + 3, kBox.y + 3, kBox.width, kBox.height, true);
-    canvas_.FillRect(kBox.x, kBox.y, kBox.width, kBox.height, false);
-    canvas_.Rect(kBox.x, kBox.y, kBox.width, kBox.height, true);
-    canvas_.Rect(kBox.x + 1, kBox.y + 1, kBox.width - 2, kBox.height - 2, true);
+    canvas_->FillRect(kBox.x + 3, kBox.y + 3, kBox.width, kBox.height, true);
+    canvas_->FillRect(kBox.x, kBox.y, kBox.width, kBox.height, false);
+    canvas_->Rect(kBox.x, kBox.y, kBox.width, kBox.height, true);
+    canvas_->Rect(kBox.x + 1, kBox.y + 1, kBox.width - 2, kBox.height - 2, true);
 
-    canvas_.FillRect(kBox.x + 2, kBox.y + 2, kBox.width - 4, 28, true);
-    canvas_.TextUtf8Centered(kBox.x + kBox.width / 2, kBox.y + 8, title,
-                             Note4FontZh14(), false);
-    canvas_.TextUtf8Centered(kBox.x + kBox.width / 2, kBox.y + 56, message,
-                             Note4FontZh14(), true);
+    canvas_->FillRect(kBox.x + 2, kBox.y + 2, kBox.width - 4, 28, true);
+    canvas_->TextUtf8Centered(kBox.x + kBox.width / 2, kBox.y + 8, title,
+                              Note4FontZh14(), false);
+    canvas_->TextUtf8Centered(kBox.x + kBox.width / 2, kBox.y + 56, message,
+                              Note4FontZh14(), true);
 
     if (full_refresh || !has_base_frame_) {
         PushFull();
@@ -352,7 +363,7 @@ void Note4SettingsUi::ShowToast(const char* title, const char* message,
 }
 
 void Note4SettingsUi::Run(Note4Config* config, const Note4SettingsCallbacks& cb) {
-    if (config == nullptr) {
+    if (config == nullptr || canvas_ == nullptr) {
         return;
     }
     has_base_frame_ = false;
@@ -443,7 +454,10 @@ bool Note4SettingsUi::RunSoundMenu(Note4Config* config,
         if (res == MenuResult::kShutdown) return true;
 
         if (sel == 0) {
-            config->volume = static_cast<uint8_t>((config->volume + 10) % 110);
+            config->volume =
+                (config->volume >= 100)
+                    ? 0
+                    : static_cast<uint8_t>(std::min<int>(100, config->volume + 10));
             if (cb.on_config_changed) cb.on_config_changed(*config);
             if (cb.on_volume_preview && config->volume > 0) {
                 cb.on_volume_preview(config->volume);
@@ -486,16 +500,10 @@ bool Note4SettingsUi::RunDisplayMenu(Note4Config* config,
                       static_cast<unsigned>(vis_cnt),
                       static_cast<unsigned>(count));
 
-        std::string standby_str =
-            (config->standby_page == 0)
-                ? "跟随默认主页"
-                : page_name(static_cast<uint8_t>(config->standby_page - 1));
-
         return {
             {"全局粗体", BoolText(config->global_bold)},
             {"默认主页", page_name(config->default_page)},
             {"显示农历", BoolText(config->show_lunar)},
-            {"待机页面", standby_str},
             {"可见页面", vis_buf},
             {"切换间隔", FormatIntervalMin(config->switch_interval_min, true)},
         };
@@ -525,15 +533,11 @@ bool Note4SettingsUi::RunDisplayMenu(Note4Config* config,
             config->show_lunar = !config->show_lunar;
             if (cb.on_config_changed) cb.on_config_changed(*config);
         } else if (sel == 3) {
-            config->standby_page = static_cast<uint8_t>(
-                (config->standby_page + 1) % (page_count + 1));
-            if (cb.on_config_changed) cb.on_config_changed(*config);
-        } else if (sel == 4) {
             if (RunVisiblePagesMenu(config, cb)) {
                 return true;
             }
             full = true;
-        } else if (sel == 5) {
+        } else if (sel == 4) {
             config->switch_interval_min = NextValueInCycle(
                 config->switch_interval_min, kSwitchIntervals,
                 sizeof(kSwitchIntervals) / sizeof(kSwitchIntervals[0]));
@@ -548,6 +552,8 @@ bool Note4SettingsUi::RunVisiblePagesMenu(Note4Config* config,
     bool full = true;
     const size_t page_count =
         std::max<size_t>(1, cb.get_page_count ? cb.get_page_count() : 1);
+    const uint32_t valid_mask =
+        (page_count >= 32) ? 0xFFFFFFFFU : ((1U << page_count) - 1U);
 
     auto build = [&]() -> std::vector<MenuRow> {
         std::vector<MenuRow> rows;
@@ -571,10 +577,11 @@ bool Note4SettingsUi::RunVisiblePagesMenu(Note4Config* config,
         if (res == MenuResult::kBack) return false;
         if (res == MenuResult::kShutdown) return true;
 
+        if (sel >= 32) continue;
         const uint32_t bit = 1U << sel;
         const uint32_t candidate = config->visible_pages_mask ^ bit;
-        // Keep at least one page visible at all times.
-        if (candidate != 0) {
+        // Keep at least one currently-existing page visible at all times.
+        if ((candidate & valid_mask) != 0) {
             config->visible_pages_mask = candidate;
             if (cb.on_config_changed) cb.on_config_changed(*config);
         }
@@ -771,35 +778,37 @@ bool Note4SettingsUi::RunAboutScreen(const Note4Config& config,
     const StatusBarState sb_base =
         cb.get_status_bar ? cb.get_status_bar() : StatusBarState{};
 
-    canvas_.SetGlobalBold(config.global_bold);
-    canvas_.Clear(true);
+    if (canvas_ == nullptr) {
+        return false;
+    }
+    canvas_->SetGlobalBold(config.global_bold);
+    canvas_->Clear(true);
 
     StatusBarState sb = sb_base;
     sb.page_count = 0;
     sb.left_label = "设置 › 关于";
-    Note4StatusBar::Render(canvas_, sb);
+    Note4StatusBar::Render(*canvas_, sb);
 
-    // Header title
-    canvas_.TextUtf8(16, 38, info.app_name, Note4FontZh14(), true);
-    canvas_.TextUtf8Right(384, 39, info.firmware_version, Note4FontNum15(),
-                          true);
-    canvas_.HLine(16, 58, 368, true);
+    // Header title (use Zh14 for firmware_version so 'v' glyph renders cleanly)
+    canvas_->TextUtf8(16, 38, info.app_name, Note4FontZh14(), true);
+    canvas_->TextUtf8Right(384, 38, info.firmware_version, Note4FontZh14(),
+                           true);
+    canvas_->HLine(16, 58, 368, true);
 
     char hw_buf[48] = {};
     std::snprintf(hw_buf, sizeof(hw_buf), "ESP32-S3  (%uMB Flash / %uMB PSRAM)",
                   static_cast<unsigned>(info.flash_mb),
                   static_cast<unsigned>(info.psram_mb));
 
-    char bat_buf[48] = {};
+    char bat_buf[64] = {};
+    const char* rtc_str = info.rtc_ok ? "RTC 正常" : "RTC 异常";
     if (power.battery_valid) {
-        std::snprintf(bat_buf, sizeof(bat_buf), "%u%% (%umV)  %s",
-                      static_cast<unsigned>(power.battery_percent),
-                      static_cast<unsigned>(power.battery_mv),
-                      power.charge.charging
-                          ? "充电中"
-                          : (power.charge.full ? "已充满" : "电池供电"));
+        const unsigned bat_pct =
+            power.charge.full ? 100U : static_cast<unsigned>(power.battery_percent);
+        std::snprintf(bat_buf, sizeof(bat_buf), "%u%% (%umV) · %s",
+                      bat_pct, static_cast<unsigned>(power.battery_mv), rtc_str);
     } else {
-        std::snprintf(bat_buf, sizeof(bat_buf), "未检测到电池");
+        std::snprintf(bat_buf, sizeof(bat_buf), "无电池 · %s", rtc_str);
     }
 
     struct InfoRow {
@@ -818,16 +827,16 @@ bool Note4SettingsUi::RunAboutScreen(const Note4Config& config,
 
     for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); ++i) {
         const int y = 68 + static_cast<int>(i) * 28;
-        canvas_.TextUtf8(18, y, rows[i].k, Note4FontZh12(), true);
-        canvas_.TextUtf8Right(382, y, rows[i].v, Note4FontZh12(), true);
+        canvas_->TextUtf8(18, y, rows[i].k, Note4FontZh12(), true);
+        canvas_->TextUtf8Right(382, y, rows[i].v, Note4FontZh12(), true);
         if (i + 1 < sizeof(rows) / sizeof(rows[0])) {
-            canvas_.DashedHLine(18, y + 20, 364, 2, 3, true);
+            canvas_->DashedHLine(18, y + 20, 364, 2, 3, true);
         }
     }
 
-    canvas_.HLine(0, kFooterTop, Note4Canvas::kWidth, true);
-    canvas_.TextUtf8Centered(Note4Canvas::kWidth / 2, kFooterTop + 6,
-                             "长按上键: 返回设置", Note4FontZh12(), true);
+    canvas_->HLine(0, kFooterTop, Note4Canvas::kWidth, true);
+    canvas_->TextUtf8Centered(Note4Canvas::kWidth / 2, kFooterTop + 6,
+                              "长按上键: 返回设置", Note4FontZh12(), true);
 
     PushFull();
 

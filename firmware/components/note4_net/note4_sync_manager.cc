@@ -19,9 +19,10 @@ void Note4SyncManager::RegisterProvider(Note4SyncProvider* provider) {
     }
 }
 
-Note4SyncReport Note4SyncManager::SyncAll(const Note4Config& config,
-                                          bool manual_trigger,
-                                          Note4SyncProgressCb on_progress) {
+Note4SyncReport Note4SyncManager::SyncAll(
+    const Note4Config& config, bool manual_trigger,
+    Note4SyncProgressCb on_progress, Note4SyncProviderFilter provider_filter,
+    bool keep_wifi_connected) {
     Note4SyncReport report;
 
     // 1. Check Wi-Fi configuration
@@ -107,6 +108,9 @@ Note4SyncReport Note4SyncManager::SyncAll(const Note4Config& config,
         if (provider == nullptr || !provider->ShouldSync(config)) {
             continue;
         }
+        if (provider_filter && !provider_filter(*provider)) {
+            continue;
+        }
         ++report.providers_total;
 
         esp_err_t last_err = ESP_FAIL;
@@ -144,6 +148,9 @@ Note4SyncReport Note4SyncManager::SyncAll(const Note4Config& config,
         }
         if (last_err == ESP_OK) {
             ++report.providers_succeeded;
+            if (provider->id() != nullptr) {
+                report.synced_provider_ids.emplace_back(provider->id());
+            }
             ESP_LOGI(kTag, "provider '%s' synced cleanly", provider->id());
         } else {
             ESP_LOGE(kTag, "provider '%s' failed after %u retries",
@@ -153,7 +160,8 @@ Note4SyncReport Note4SyncManager::SyncAll(const Note4Config& config,
 
     // 5. Capture signal strength before power-saving disconnect
     report.final_wifi_icon = wifi_->GetIconState();
-    if (config.wifi_mode != Note4WifiMode::kAlwaysOn &&
+    if (!keep_wifi_connected &&
+        config.wifi_mode != Note4WifiMode::kAlwaysOn &&
         !config.standby_network) {
         wifi_->Disconnect();
     }

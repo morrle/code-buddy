@@ -2,8 +2,7 @@
 
 #include <algorithm>
 #include <cstdlib>
-
-#include "zectrix_ascii_font_8x16.h"
+#include <cstring>
 
 void Note4Canvas::Clear(bool white) {
     pixels_.fill(white ? 0xFF : 0x00);
@@ -37,8 +36,41 @@ void Note4Canvas::HLine(int x, int y, int width, bool black) {
     }
     const int left = std::max(0, x);
     const int right = std::min(kWidth, x + width);
-    for (int px = left; px < right; ++px) {
-        Pixel(px, y, black);
+    if (left >= right) {
+        return;
+    }
+
+    uint8_t* row = pixels_.data() + static_cast<size_t>(y) * kStride;
+    const int first_byte = left >> 3;
+    const int last_byte = (right - 1) >> 3;
+    const uint8_t first_mask = static_cast<uint8_t>(0xFFU >> (left & 7));
+    const int end_bits = ((right - 1) & 7) + 1;
+    const uint8_t last_mask = static_cast<uint8_t>(0xFFU << (8 - end_bits));
+
+    if (first_byte == last_byte) {
+        const uint8_t mask = static_cast<uint8_t>(first_mask & last_mask);
+        if (black) {
+            row[first_byte] &= static_cast<uint8_t>(~mask);
+        } else {
+            row[first_byte] |= mask;
+        }
+        return;
+    }
+
+    if (black) {
+        row[first_byte] &= static_cast<uint8_t>(~first_mask);
+        if (last_byte - first_byte > 1) {
+            std::memset(row + first_byte + 1, 0x00,
+                        static_cast<size_t>(last_byte - first_byte - 1));
+        }
+        row[last_byte] &= static_cast<uint8_t>(~last_mask);
+    } else {
+        row[first_byte] |= first_mask;
+        if (last_byte - first_byte > 1) {
+            std::memset(row + first_byte + 1, 0xFF,
+                        static_cast<size_t>(last_byte - first_byte - 1));
+        }
+        row[last_byte] |= last_mask;
     }
 }
 
@@ -113,14 +145,13 @@ void Note4Canvas::Rect(int x, int y, int width, int height, bool black) {
 }
 
 void Note4Canvas::FillRect(int x, int y, int width, int height, bool black) {
-    const int left = std::max(0, x);
+    if (width <= 0 || height <= 0) {
+        return;
+    }
     const int top = std::max(0, y);
-    const int right = std::min(kWidth, x + width);
     const int bottom = std::min(kHeight, y + height);
     for (int py = top; py < bottom; ++py) {
-        for (int px = left; px < right; ++px) {
-            Pixel(px, py, black);
-        }
+        HLine(x, py, width, black);
     }
 }
 
@@ -234,19 +265,6 @@ void Note4Canvas::Circle(int cx, int cy, int radius, bool black) {
         ++x;
         ddF_x += 2;
         f += ddF_x;
-    }
-}
-
-void Note4Canvas::FillCircle(int cx, int cy, int radius, bool black) {
-    if (radius < 0) {
-        return;
-    }
-    for (int dy = -radius; dy <= radius; ++dy) {
-        for (int dx = -radius; dx <= radius; ++dx) {
-            if (dx * dx + dy * dy <= radius * radius) {
-                Pixel(cx + dx, cy + dy, black);
-            }
-        }
     }
 }
 
@@ -386,6 +404,15 @@ void Note4Canvas::TextUtf8Centered(int center_x, int y, const char* utf8,
              font, black, letter_spacing);
 }
 
+int Note4Canvas::MeasureCodepoint(uint32_t codepoint,
+                                  const Note4BitmapFont& font) const {
+    const Note4GlyphEntry* g = FindGlyph(font, codepoint);
+    if (g == nullptr) {
+        g = FindGlyph(font, '?');
+    }
+    return (g != nullptr) ? g->advance : (font.line_height / 2);
+}
+
 int Note4Canvas::MeasureUtf8(const char* utf8, const Note4BitmapFont& font,
                              int letter_spacing) const {
     if (utf8 == nullptr) {
@@ -396,75 +423,11 @@ int Note4Canvas::MeasureUtf8(const char* utf8, const Note4BitmapFont& font,
     const char* p = utf8;
     while (*p != '\0') {
         const uint32_t cp = NextUtf8Codepoint(&p);
-        const Note4GlyphEntry* g = FindGlyph(font, cp);
-        if (g == nullptr) {
-            g = FindGlyph(font, '?');
-        }
-        width += (g != nullptr) ? g->advance : (font.line_height / 2);
+        width += MeasureCodepoint(cp, font);
         if (count > 0) {
             width += letter_spacing;
         }
         ++count;
-    }
-    return width;
-}
-
-void Note4Canvas::Text(int x, int y, const char* text, int scale,
-                       bool inverted) {
-    if (text == nullptr || scale <= 0) {
-        return;
-    }
-    int cursor_x = x;
-    for (const unsigned char* cursor =
-             reinterpret_cast<const unsigned char*>(text);
-         *cursor != '\0'; ++cursor) {
-        unsigned char code = *cursor;
-        if (code < 0x20 || code > 0x7E) {
-            code = '?';
-        }
-        const size_t glyph_index = code - 0x20;
-        const uint16_t* glyph = kZectrixAsciiFont8x16[glyph_index];
-        const int glyph_width = kZectrixAsciiFontWidths[glyph_index];
-        if (inverted) {
-            FillRect(cursor_x, y, glyph_width * scale, 16 * scale, true);
-        }
-        for (int row = 0; row < 16; ++row) {
-            for (int column = 0; column < glyph_width; ++column) {
-                const bool set = (glyph[row] & (1U << (15 - column))) != 0;
-                if (!set && !inverted) {
-                    continue;
-                }
-                FillRect(cursor_x + column * scale, y + row * scale,
-                         scale, scale, inverted ? !set : true);
-            }
-        }
-        cursor_x += glyph_width * scale;
-    }
-}
-
-void Note4Canvas::TextRight(int right_x, int y, const char* text, int scale,
-                            bool inverted) {
-    Text(right_x - TextWidth(text, scale), y, text, scale, inverted);
-}
-
-void Note4Canvas::TextCentered(int center_x, int y, const char* text, int scale,
-                               bool inverted) {
-    Text(center_x - TextWidth(text, scale) / 2, y, text, scale, inverted);
-}
-
-int Note4Canvas::TextWidth(const char* text, int scale) const {
-    if (text == nullptr || scale <= 0) {
-        return 0;
-    }
-    int width = 0;
-    for (const unsigned char* cursor =
-             reinterpret_cast<const unsigned char*>(text);
-         *cursor != '\0'; ++cursor) {
-        unsigned char code = *cursor;
-        if (code < 0x20 || code > 0x7E) {
-            code = '?';
-        }
-        width += kZectrixAsciiFontWidths[code - 0x20] * scale;
     }
     return width;
 }
@@ -476,6 +439,27 @@ void Note4Canvas::ExtractSubRect(const Note4Rect& rect,
     }
     const int row_bytes = (rect.width + 7) / 8;
     out->assign(static_cast<size_t>(row_bytes) * rect.height, 0xFF);
+
+    // Fast path for byte-aligned horizontal rects wholly inside canvas bounds.
+    if (rect.x >= 0 && rect.y >= 0 && (rect.x & 7) == 0 &&
+        rect.x + rect.width <= kWidth && rect.y + rect.height <= kHeight) {
+        const int src_col_byte = rect.x >> 3;
+        const int rem_bits = rect.width & 7;
+        const uint8_t tail_pad =
+            rem_bits == 0 ? 0x00 : static_cast<uint8_t>(0xFFU >> rem_bits);
+        for (int row = 0; row < rect.height; ++row) {
+            const uint8_t* src = pixels_.data() +
+                                 static_cast<size_t>(rect.y + row) * kStride +
+                                 src_col_byte;
+            uint8_t* dst = out->data() + static_cast<size_t>(row) * row_bytes;
+            std::memcpy(dst, src, static_cast<size_t>(row_bytes));
+            if (rem_bits != 0) {
+                dst[row_bytes - 1] |= tail_pad;
+            }
+        }
+        return;
+    }
+
     for (int row = 0; row < rect.height; ++row) {
         for (int col = 0; col < rect.width; ++col) {
             if (IsBlack(rect.x + col, rect.y + row)) {

@@ -1,0 +1,254 @@
+#include "note4_cli_log_hub.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+
+#include "driver/usb_serial_jtag.h"
+
+namespace {
+
+std::atomic<Note4CliLogHub*> g_active_log_hub{nullptr};
+// Simple per-task re-entrancy guard (avoids deadlock/log storm if logging
+// happens while inside HandleVprintf or a log sink).
+std::atomic<TaskHandle_t> g_in_vprintf_task{nullptr};
+
+}  // namespace
+
+Note4CliLogHub::~Note4CliLogHub() { Stop(); }
+
+esp_err_t Note4CliLogHub::Start() {
+    if (running_.load(std::memory_order_acquire)) {
+        return ESP_OK;
+    }
+
+    notify_sem_ = xSemaphoreCreateBinary();
+    if (notify_sem_ == nullptr) {
+        return ESP_ERR_NO_MEM;
+    }
+
+    running_.store(true, std::memory_order_release);
+    task_running_.store(true, std::memory_order_release);
+    if (xTaskCreate(DispatchTaskEntry, "note4_loghub", 4096, this, 3, &task_) !=
+        pdPASS) {
+        running_.store(false, std::memory_order_release);
+        task_running_.store(false, std::memory_order_release);
+        vSemaphoreDelete(notify_sem_);
+        notify_sem_ = nullptr;
+        return ESP_ERR_NO_MEM;
+    }
+
+    g_active_log_hub.store(this, std::memory_order_release);
+    orig_vprintf_ = esp_log_set_vprintf(&Note4CliLogHub::VprintfHook);
+    return ESP_OK;
+}
+
+void Note4CliLogHub::Stop() {
+    if (!running_.exchange(false, std::memory_order_acq_rel)) {
+        return;
+    }
+    if (orig_vprintf_ != nullptr) {
+        esp_log_set_vprintf(orig_vprintf_);
+        orig_vprintf_ = nullptr;
+    }
+    Note4CliLogHub* expected = this;
+    g_active_log_hub.compare_exchange_strong(expected, nullptr,
+                                             std::memory_order_acq_rel);
+    if (notify_sem_ != nullptr) {
+        xSemaphoreGive(notify_sem_);
+    }
+    for (int i = 0; i < 100 && task_running_.load(std::memory_order_acquire);
+         ++i) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    if (!task_running_.load(std::memory_order_acquire) &&
+        notify_sem_ != nullptr) {
+        vSemaphoreDelete(notify_sem_);
+        notify_sem_ = nullptr;
+    }
+}
+
+void Note4CliLogHub::WriteConsoleAtomic(const char* data, size_t len) {
+    if (data == nullptr || len == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(console_mutex_);
+    if (usb_serial_jtag_is_driver_installed()) {
+        if (!usb_serial_jtag_is_connected()) {
+            return;
+        }
+        size_t sent = 0;
+        while (sent < len) {
+            if (!usb_serial_jtag_is_connected()) {
+                break;
+            }
+            const size_t chunk = std::min<size_t>(len - sent, 256);
+            const int n = usb_serial_jtag_write_bytes(
+                data + sent, chunk, pdMS_TO_TICKS(200));
+            if (n <= 0) {
+                break;
+            }
+            sent += static_cast<size_t>(n);
+        }
+        if (sent > 0 && usb_serial_jtag_is_connected()) {
+            usb_serial_jtag_wait_tx_done(pdMS_TO_TICKS(100));
+        }
+    } else {
+        std::fwrite(data, 1, len, stdout);
+        std::fflush(stdout);
+    }
+}
+
+std::vector<std::string> Note4CliLogHub::GetTailLines(size_t tail) const {
+    std::lock_guard<std::mutex> lock(ring_mutex_);
+    std::vector<std::string> out;
+    if (tail == 0 || ring_.empty()) {
+        return out;
+    }
+    const size_t take = std::min(tail, ring_.size());
+    const size_t start = ring_.size() - take;
+    out.reserve(take);
+    for (size_t i = start; i < ring_.size(); ++i) {
+        out.push_back(ring_[i]);
+    }
+    return out;
+}
+
+uint32_t Note4CliLogHub::AddSink(LogSinkFn sink) {
+    if (!sink) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(sinks_mutex_);
+    const uint32_t id = next_sink_id_++;
+    sinks_.push_back({id, std::move(sink)});
+    return id;
+}
+
+void Note4CliLogHub::RemoveSink(uint32_t sink_id) {
+    if (sink_id == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(sinks_mutex_);
+    sinks_.erase(std::remove_if(sinks_.begin(), sinks_.end(),
+                                [sink_id](const SinkEntry& e) {
+                                    return e.id == sink_id;
+                                }),
+                 sinks_.end());
+}
+
+int Note4CliLogHub::VprintfHook(const char* fmt, va_list args) {
+    Note4CliLogHub* hub = g_active_log_hub.load(std::memory_order_acquire);
+    if (hub == nullptr) {
+        return std::vprintf(fmt, args);
+    }
+    return hub->HandleVprintf(fmt, args);
+}
+
+int Note4CliLogHub::HandleVprintf(const char* fmt, va_list args) {
+    if (xPortInIsrContext()) {
+        return 0;
+    }
+    const TaskHandle_t cur_task = xTaskGetCurrentTaskHandle();
+    if (g_in_vprintf_task.load(std::memory_order_acquire) == cur_task) {
+        // Prevent recursive deadlock if a log fires inside the log hook itself.
+        return 0;
+    }
+
+    char buf[384];
+    va_list copy;
+    va_copy(copy, args);
+    const int n = std::vsnprintf(buf, sizeof(buf), fmt, copy);
+    va_end(copy);
+
+    const size_t actual_len =
+        (n > 0) ? std::min<size_t>(static_cast<size_t>(n), sizeof(buf) - 1) : 0;
+    if (actual_len == 0) {
+        return n;
+    }
+
+    // 1. Write to console atomically so USB @CB1: RPC responses never interleave.
+    //    Skip USB TX completely when USB host is disconnected so battery operation
+    //    never stalls 20ms per log line once the 4KB TX buffer fills up.
+    {
+        std::lock_guard<std::mutex> lock(console_mutex_);
+        g_in_vprintf_task.store(cur_task, std::memory_order_release);
+        if (usb_serial_jtag_is_driver_installed()) {
+            if (usb_serial_jtag_is_connected()) {
+                usb_serial_jtag_write_bytes(buf, actual_len, pdMS_TO_TICKS(20));
+            }
+        } else if (orig_vprintf_ != nullptr) {
+            orig_vprintf_(fmt, args);
+        } else {
+            std::fwrite(buf, 1, actual_len, stdout);
+        }
+        g_in_vprintf_task.store(nullptr, std::memory_order_release);
+    }
+
+    // 2. Append to ring buffer and signal async fan-out task.
+    //    Avoid log amplification storm if DispatchTask itself logs an error.
+    if (running_.load(std::memory_order_acquire) && cur_task != task_) {
+        std::string line(buf, actual_len);
+        if (line.back() != '\n') {
+            line.push_back('\n');
+        }
+        PushLine(line);
+    }
+    return n;
+}
+
+void Note4CliLogHub::PushLine(const std::string& line) {
+    {
+        std::lock_guard<std::mutex> lock(ring_mutex_);
+        ring_.push_back(line);
+        while (ring_.size() > kMaxRingLines) {
+            ring_.pop_front();
+        }
+        if (pending_.size() >= kMaxPendingQueue) {
+            pending_.pop_front();
+        }
+        pending_.push_back(line);
+    }
+    if (notify_sem_ != nullptr) {
+        xSemaphoreGive(notify_sem_);
+    }
+}
+
+void Note4CliLogHub::DispatchTaskEntry(void* arg) {
+    auto* self = static_cast<Note4CliLogHub*>(arg);
+    self->DispatchLoop();
+    self->task_ = nullptr;
+    self->task_running_.store(false, std::memory_order_release);
+    vTaskDelete(nullptr);
+}
+
+void Note4CliLogHub::DispatchLoop() {
+    while (running_.load(std::memory_order_acquire)) {
+        xSemaphoreTake(notify_sem_, pdMS_TO_TICKS(2000));
+        while (running_.load(std::memory_order_acquire)) {
+            std::string line;
+            {
+                std::lock_guard<std::mutex> lock(ring_mutex_);
+                if (pending_.empty()) {
+                    break;
+                }
+                line = std::move(pending_.front());
+                pending_.pop_front();
+            }
+
+            std::vector<LogSinkFn> sinks_copy;
+            {
+                std::lock_guard<std::mutex> lock(sinks_mutex_);
+                sinks_copy.reserve(sinks_.size());
+                for (const auto& s : sinks_) {
+                    sinks_copy.push_back(s.fn);
+                }
+            }
+            for (const auto& fn : sinks_copy) {
+                if (fn) {
+                    fn(line);
+                }
+            }
+        }
+    }
+}

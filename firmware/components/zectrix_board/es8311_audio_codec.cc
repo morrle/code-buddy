@@ -4,7 +4,11 @@
 
 #include "i2c_bus_lock.h"
 
-#define TAG "Es8311AudioCodec"
+namespace {
+
+constexpr char kTag[] = "Es8311AudioCodec";
+
+}  // namespace
 
 Es8311AudioCodec::Es8311AudioCodec(void* i2c_master_handle, i2c_port_t i2c_port, int input_sample_rate, int output_sample_rate,
     gpio_num_t mclk, gpio_num_t bclk, gpio_num_t ws, gpio_num_t dout, gpio_num_t din,
@@ -18,8 +22,14 @@ Es8311AudioCodec::Es8311AudioCodec(void* i2c_master_handle, i2c_port_t i2c_port,
     pa_inverted_ = pa_inverted;
     input_gain_ = 30;
 
-    assert(input_sample_rate_ == output_sample_rate_);
-    CreateDuplexChannels(mclk, bclk, ws, dout, din);
+    if (input_sample_rate_ != output_sample_rate_ || input_sample_rate_ <= 0) {
+        ESP_LOGE(kTag, "Invalid sample rates: in=%d out=%d", input_sample_rate_, output_sample_rate_);
+        return;
+    }
+    if (!CreateDuplexChannels(mclk, bclk, ws, dout, din)) {
+        ESP_LOGE(kTag, "Failed to create I2S duplex channels");
+        return;
+    }
 
     // Initialize the data, control and GPIO interfaces.
     audio_codec_i2s_cfg_t i2s_cfg = {};
@@ -27,7 +37,10 @@ Es8311AudioCodec::Es8311AudioCodec(void* i2c_master_handle, i2c_port_t i2c_port,
     i2s_cfg.rx_handle = rx_handle_;
     i2s_cfg.tx_handle = tx_handle_;
     data_if_ = audio_codec_new_i2s_data(&i2s_cfg);
-    assert(data_if_ != NULL);
+    if (data_if_ == nullptr) {
+        ESP_LOGE(kTag, "Failed to allocate I2S data interface");
+        return;
+    }
 
     // Output
     audio_codec_i2c_cfg_t i2c_cfg = {
@@ -36,12 +49,16 @@ Es8311AudioCodec::Es8311AudioCodec(void* i2c_master_handle, i2c_port_t i2c_port,
         .bus_handle = i2c_master_handle,
     };
     ScopedI2cBusLock bus_lock("Es8311AudioCodec::Es8311AudioCodec");
-    ESP_ERROR_CHECK(bus_lock.status());
+    if (!bus_lock.locked()) {
+        ESP_LOGE(kTag, "I2C bus lock failed during ES8311 init");
+        return;
+    }
     ctrl_if_ = audio_codec_new_i2c_ctrl(&i2c_cfg);
-    assert(ctrl_if_ != NULL);
-
     gpio_if_ = audio_codec_new_gpio();
-    assert(gpio_if_ != NULL);
+    if (ctrl_if_ == nullptr || gpio_if_ == nullptr) {
+        ESP_LOGE(kTag, "Failed to allocate ES8311 control/GPIO interfaces");
+        return;
+    }
 
     es8311_codec_cfg_t es8311_cfg = {};
     es8311_cfg.ctrl_if = ctrl_if_;
@@ -55,25 +72,55 @@ Es8311AudioCodec::Es8311AudioCodec(void* i2c_master_handle, i2c_port_t i2c_port,
     codec_if_ = es8311_codec_new(&es8311_cfg);
 
     if (codec_if_ == nullptr) {
-        ESP_LOGE(TAG, "Failed to create Es8311AudioCodec");
+        ESP_LOGE(kTag, "Failed to create Es8311AudioCodec");
     } else {
-        ESP_LOGI(TAG, "Es8311AudioCodec initialized");
+        ESP_LOGI(kTag, "Es8311AudioCodec initialized");
     }
 }
 
 Es8311AudioCodec::~Es8311AudioCodec() {
     ScopedI2cBusLock bus_lock("Es8311AudioCodec::~Es8311AudioCodec");
-    esp_codec_dev_delete(dev_);
+    if (dev_ != nullptr) {
+        esp_codec_dev_close(dev_);
+        esp_codec_dev_delete(dev_);
+        dev_ = nullptr;
+    }
 
-    audio_codec_delete_codec_if(codec_if_);
-    audio_codec_delete_ctrl_if(ctrl_if_);
-    audio_codec_delete_gpio_if(gpio_if_);
-    audio_codec_delete_data_if(data_if_);
+    if (codec_if_ != nullptr) audio_codec_delete_codec_if(codec_if_);
+    if (ctrl_if_ != nullptr) audio_codec_delete_ctrl_if(ctrl_if_);
+    if (gpio_if_ != nullptr) audio_codec_delete_gpio_if(gpio_if_);
+    if (data_if_ != nullptr) audio_codec_delete_data_if(data_if_);
+
+    if (tx_handle_ != nullptr) {
+        i2s_channel_disable(tx_handle_);
+        i2s_del_channel(tx_handle_);
+        tx_handle_ = nullptr;
+    }
+    if (rx_handle_ != nullptr) {
+        i2s_channel_disable(rx_handle_);
+        i2s_del_channel(rx_handle_);
+        rx_handle_ = nullptr;
+    }
+}
+
+void Es8311AudioCodec::DisableI2sChannels() {
+    if (tx_handle_ != nullptr) {
+        i2s_channel_disable(tx_handle_);
+    }
+    if (rx_handle_ != nullptr) {
+        i2s_channel_disable(rx_handle_);
+    }
 }
 
 void Es8311AudioCodec::UpdateDeviceState() {
     ScopedI2cBusLock bus_lock("Es8311AudioCodec::UpdateDeviceState");
-    ESP_ERROR_CHECK(bus_lock.status());
+    if (!bus_lock.locked()) {
+        ESP_LOGW(kTag, "I2C bus lock timeout in UpdateDeviceState");
+        if (!input_enabled_ && !output_enabled_) {
+            DisableI2sChannels();
+        }
+        return;
+    }
     if ((input_enabled_ || output_enabled_) && dev_ == nullptr) {
         esp_codec_dev_cfg_t dev_cfg = {
             .dev_type = ESP_CODEC_DEV_TYPE_IN_OUT,
@@ -81,37 +128,56 @@ void Es8311AudioCodec::UpdateDeviceState() {
             .data_if = data_if_,
         };
         dev_ = esp_codec_dev_new(&dev_cfg);
-        assert(dev_ != NULL);
+        if (dev_ == nullptr) {
+            ESP_LOGE(kTag, "Failed to allocate esp_codec_dev");
+            DisableI2sChannels();
+            return;
+        }
 
         esp_codec_dev_sample_info_t fs = {
             .bits_per_sample = 16,
             .channel = 1,
             .channel_mask = 0,
-            .sample_rate = (uint32_t)input_sample_rate_,
+            .sample_rate = static_cast<uint32_t>(input_sample_rate_),
             .mclk_multiple = 0,
         };
-        ESP_ERROR_CHECK(esp_codec_dev_open(dev_, &fs));
-        ESP_ERROR_CHECK(esp_codec_dev_set_in_gain(dev_, input_gain_));
-        ESP_ERROR_CHECK(esp_codec_dev_set_out_vol(dev_, output_volume_));
+        esp_err_t err = esp_codec_dev_open(dev_, &fs);
+        if (err != ESP_OK) {
+            ESP_LOGE(kTag, "esp_codec_dev_open failed: %s", esp_err_to_name(err));
+            esp_codec_dev_close(dev_);
+            esp_codec_dev_delete(dev_);
+            dev_ = nullptr;
+            DisableI2sChannels();
+            return;
+        }
+        err = esp_codec_dev_set_in_gain(dev_, input_gain_);
+        if (err != ESP_OK) {
+            ESP_LOGW(kTag, "Failed to set input gain: %s", esp_err_to_name(err));
+        }
+        err = esp_codec_dev_set_out_vol(dev_, output_volume_);
+        if (err != ESP_OK) {
+            ESP_LOGW(kTag, "Failed to set output volume: %s", esp_err_to_name(err));
+        }
     } else if (!input_enabled_ && !output_enabled_ && dev_ != nullptr) {
         esp_err_t err = esp_codec_dev_close(dev_);
         if (err != ESP_OK) {
-            ESP_LOGW(TAG, "Failed to close codec device: %s", esp_err_to_name(err));
+            ESP_LOGW(kTag, "Failed to close codec device: %s", esp_err_to_name(err));
         }
         esp_codec_dev_delete(dev_);
         dev_ = nullptr;
+        DisableI2sChannels();
+    } else if (!input_enabled_ && !output_enabled_) {
+        DisableI2sChannels();
     }
     if (pa_pin_ != GPIO_NUM_NC) {
-        int level = output_enabled_ ? 1 : 0;
+        const int level = (output_enabled_ && dev_ != nullptr) ? 1 : 0;
         gpio_hold_dis(pa_pin_);
         gpio_set_level(pa_pin_, pa_inverted_ ? !level : level);
         gpio_hold_en(pa_pin_);
     }
 }
 
-void Es8311AudioCodec::CreateDuplexChannels(gpio_num_t mclk, gpio_num_t bclk, gpio_num_t ws, gpio_num_t dout, gpio_num_t din) {
-    assert(input_sample_rate_ == output_sample_rate_);
-
+bool Es8311AudioCodec::CreateDuplexChannels(gpio_num_t mclk, gpio_num_t bclk, gpio_num_t ws, gpio_num_t dout, gpio_num_t din) {
     i2s_chan_config_t chan_cfg = {};
     chan_cfg.id = I2S_NUM_0;
     chan_cfg.role = I2S_ROLE_MASTER;
@@ -120,7 +186,13 @@ void Es8311AudioCodec::CreateDuplexChannels(gpio_num_t mclk, gpio_num_t bclk, gp
     chan_cfg.auto_clear_after_cb = true;
     chan_cfg.auto_clear_before_cb = false;
     chan_cfg.intr_priority = 0;
-    ESP_ERROR_CHECK(i2s_new_channel(&chan_cfg, &tx_handle_, &rx_handle_));
+    esp_err_t err = i2s_new_channel(&chan_cfg, &tx_handle_, &rx_handle_);
+    if (err != ESP_OK) {
+        ESP_LOGE(kTag, "i2s_new_channel failed: %s", esp_err_to_name(err));
+        tx_handle_ = nullptr;
+        rx_handle_ = nullptr;
+        return false;
+    }
 
     i2s_std_config_t std_cfg = {};
     std_cfg.clk_cfg.sample_rate_hz =
@@ -140,9 +212,24 @@ void Es8311AudioCodec::CreateDuplexChannels(gpio_num_t mclk, gpio_num_t bclk, gp
     std_cfg.gpio_cfg.dout = dout;
     std_cfg.gpio_cfg.din = din;
 
-    ESP_ERROR_CHECK(i2s_channel_init_std_mode(tx_handle_, &std_cfg));
-    ESP_ERROR_CHECK(i2s_channel_init_std_mode(rx_handle_, &std_cfg));
-    ESP_LOGI(TAG, "Duplex channels created");
+    err = i2s_channel_init_std_mode(tx_handle_, &std_cfg);
+    if (err == ESP_OK) {
+        err = i2s_channel_init_std_mode(rx_handle_, &std_cfg);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(kTag, "i2s_channel_init_std_mode failed: %s", esp_err_to_name(err));
+        if (tx_handle_ != nullptr) {
+            i2s_del_channel(tx_handle_);
+            tx_handle_ = nullptr;
+        }
+        if (rx_handle_ != nullptr) {
+            i2s_del_channel(rx_handle_);
+            rx_handle_ = nullptr;
+        }
+        return false;
+    }
+    ESP_LOGI(kTag, "Duplex channels created");
+    return true;
 }
 
 void Es8311AudioCodec::SetOutputVolume(int volume) {
@@ -155,10 +242,13 @@ void Es8311AudioCodec::SetOutputVolume(int volume) {
     AudioCodec::SetOutputVolume(volume);
     if (dev_ != nullptr && output_enabled_) {
         ScopedI2cBusLock bus_lock("Es8311AudioCodec::SetOutputVolume");
-        ESP_ERROR_CHECK(bus_lock.status());
+        if (!bus_lock.locked()) {
+            ESP_LOGW(kTag, "I2C bus lock timeout in SetOutputVolume");
+            return;
+        }
         esp_err_t err = esp_codec_dev_set_out_vol(dev_, volume);
         if (err != ESP_OK) {
-            ESP_LOGW(TAG, "Failed to set output volume to %d: %s", volume, esp_err_to_name(err));
+            ESP_LOGW(kTag, "Failed to set output volume to %d: %s", volume, esp_err_to_name(err));
         }
     }
 }

@@ -1,13 +1,14 @@
 #include "note4_quote_client.h"
 
+#include <algorithm>
 #include <cstring>
 #include <ctime>
 #include <string>
 
 #include "cJSON.h"
-#include "esp_crt_bundle.h"
-#include "esp_http_client.h"
 #include "esp_log.h"
+#include "esp_timer.h"
+#include "note4_http.h"
 #include "nvs.h"
 
 namespace note4_quote {
@@ -16,8 +17,17 @@ namespace {
 
 constexpr char kTag[] = "note4_quote";
 constexpr char kCacheNamespace[] = "note4_qt";
-constexpr char kCacheKey[] = "quote_v1";
+constexpr char kCacheKey[] = "quote_v2";
+constexpr uint32_t kCacheMagic = 0x4E345154U;  // "N4QT"
+constexpr uint16_t kCacheVersion = 1;
 constexpr size_t kMaxHttpBody = 8192;
+
+struct CachedQuoteBlob {
+    uint32_t magic = kCacheMagic;
+    uint16_t version = kCacheVersion;
+    uint16_t payload_size = sizeof(Note4QuoteSnapshot);
+    Note4QuoteSnapshot quote = {};
+};
 
 size_t Utf8CharCount(const char* s) {
     size_t count = 0;
@@ -31,47 +41,12 @@ size_t Utf8CharCount(const char* s) {
     return count;
 }
 
-esp_err_t HttpGet(const char* url, std::string* out_body, int timeout_ms) {
-    out_body->clear();
-    esp_http_client_config_t cfg = {};
-    cfg.url = url;
-    cfg.timeout_ms = timeout_ms > 0 ? timeout_ms : 10000;
-    cfg.crt_bundle_attach = esp_crt_bundle_attach;
-    cfg.buffer_size = 2048;
-    cfg.buffer_size_tx = 512;
-    cfg.event_handler = [](esp_http_client_event_t* evt) -> esp_err_t {
-        if (evt->event_id == HTTP_EVENT_ON_DATA && evt->user_data != nullptr &&
-            evt->data != nullptr && evt->data_len > 0) {
-            auto* body = static_cast<std::string*>(evt->user_data);
-            if (body->size() + static_cast<size_t>(evt->data_len) <= kMaxHttpBody) {
-                body->append(static_cast<const char*>(evt->data),
-                             static_cast<size_t>(evt->data_len));
-            }
-        }
-        return ESP_OK;
-    };
-    cfg.user_data = out_body;
-
-    esp_http_client_handle_t client = esp_http_client_init(&cfg);
-    if (client == nullptr) {
-        return ESP_ERR_NO_MEM;
-    }
-    esp_err_t err = esp_http_client_perform(client);
-    const int status = esp_http_client_get_status_code(client);
-    esp_http_client_cleanup(client);
-    if (err != ESP_OK) {
-        ESP_LOGW(kTag, "HTTP GET failed (%s): %s", url, esp_err_to_name(err));
-        return err;
-    }
-    return (status == 200) ? ESP_OK : ESP_FAIL;
-}
-
 bool TryFetchHitokoto(Note4QuoteSnapshot* out, int timeout_ms) {
     // c=i (poetry), c=k (philosophy), c=d (literature), max_length=16 chars.
     constexpr char kUrl[] =
         "https://v1.hitokoto.cn/?c=i&c=k&c=d&max_length=16&encode=json";
     std::string body;
-    if (HttpGet(kUrl, &body, timeout_ms) != ESP_OK) {
+    if (note4_http::Get(kUrl, &body, timeout_ms, kMaxHttpBody) != ESP_OK) {
         return false;
     }
 
@@ -112,7 +87,7 @@ bool TryFetchHitokoto(Note4QuoteSnapshot* out, int timeout_ms) {
 bool TryFetchJinrishici(Note4QuoteSnapshot* out, int timeout_ms) {
     constexpr char kUrl[] = "https://v1.jinrishici.com/all.json";
     std::string body;
-    if (HttpGet(kUrl, &body, timeout_ms) != ESP_OK) {
+    if (note4_http::Get(kUrl, &body, timeout_ms, kMaxHttpBody) != ESP_OK) {
         return false;
     }
 
@@ -148,14 +123,21 @@ esp_err_t FetchOnlineQuote(Note4QuoteSnapshot* out_quote, int timeout_ms) {
     if (out_quote == nullptr) {
         return ESP_ERR_INVALID_ARG;
     }
+    const int total_budget_ms = timeout_ms > 0 ? timeout_ms : 10000;
+    const int64_t deadline_us =
+        esp_timer_get_time() + static_cast<int64_t>(total_budget_ms) * 1000LL;
+    const int primary_ms = std::max(2000, (total_budget_ms * 2) / 3);
+
     Note4QuoteSnapshot fresh = {};
-    if (TryFetchHitokoto(&fresh, timeout_ms)) {
+    if (TryFetchHitokoto(&fresh, primary_ms)) {
         *out_quote = fresh;
         ESP_LOGI(kTag, "synced quote from Hitokoto: %s (%s)",
                  fresh.text, fresh.author);
         return ESP_OK;
     }
-    if (TryFetchJinrishici(&fresh, timeout_ms)) {
+    const int remaining_ms = static_cast<int>(
+        (deadline_us - esp_timer_get_time()) / 1000LL);
+    if (remaining_ms >= 1000 && TryFetchJinrishici(&fresh, remaining_ms)) {
         *out_quote = fresh;
         ESP_LOGI(kTag, "synced quote from Jinrishici: %s (%s)",
                  fresh.text, fresh.author);
@@ -171,7 +153,9 @@ esp_err_t SaveCache(const Note4QuoteSnapshot& quote) {
     if (err != ESP_OK) {
         return err;
     }
-    err = nvs_set_blob(handle, kCacheKey, &quote, sizeof(quote));
+    CachedQuoteBlob blob;
+    blob.quote = quote;
+    err = nvs_set_blob(handle, kCacheKey, &blob, sizeof(blob));
     if (err == ESP_OK) {
         err = nvs_commit(handle);
     }
@@ -188,13 +172,15 @@ esp_err_t LoadCache(Note4QuoteSnapshot* out_quote) {
     if (err != ESP_OK) {
         return err;
     }
-    size_t len = sizeof(Note4QuoteSnapshot);
-    Note4QuoteSnapshot cached = {};
-    err = nvs_get_blob(handle, kCacheKey, &cached, &len);
+    size_t len = sizeof(CachedQuoteBlob);
+    CachedQuoteBlob blob = {};
+    err = nvs_get_blob(handle, kCacheKey, &blob, &len);
     nvs_close(handle);
-    if (err == ESP_OK && len == sizeof(Note4QuoteSnapshot) && cached.valid &&
-        cached.text[0] != '\0') {
-        *out_quote = cached;
+    if (err == ESP_OK && len == sizeof(CachedQuoteBlob) &&
+        blob.magic == kCacheMagic && blob.version == kCacheVersion &&
+        blob.payload_size == sizeof(Note4QuoteSnapshot) &&
+        blob.quote.valid && blob.quote.text[0] != '\0') {
+        *out_quote = blob.quote;
         return ESP_OK;
     }
     return ESP_ERR_NOT_FOUND;

@@ -14,7 +14,8 @@ constexpr int kMaxVisualLines = 14;
 constexpr int kStreamLineStep = 15;
 constexpr int kStreamMaxWidth = 376;
 
-// Wrap a single UTF-8 string into visual lines fitting within max_width pixels.
+// Wrap a single UTF-8 string into visual lines fitting within max_width pixels
+// in O(N) time by accumulating each glyph's advance directly.
 void WrapUtf8Line(const Note4Canvas& canvas, const std::string& input,
                   const Note4BitmapFont& font, int max_width,
                   std::vector<std::string>* out) {
@@ -25,34 +26,43 @@ void WrapUtf8Line(const Note4Canvas& canvas, const std::string& input,
 
     size_t pos = 0;
     while (pos < input.size()) {
-        size_t line_start = pos;
-        size_t last_fit = pos;
-        std::string chunk;
+        const size_t line_start = pos;
+        int line_width = 0;
 
         while (pos < input.size()) {
-            const unsigned char c = static_cast<unsigned char>(input[pos]);
+            const unsigned char c0 = static_cast<unsigned char>(input[pos]);
             size_t char_len = 1;
-            if ((c & 0xE0U) == 0xC0U) char_len = 2;
-            else if ((c & 0xF0U) == 0xE0U) char_len = 3;
-            else if ((c & 0xF8U) == 0xF0U) char_len = 4;
-            if (pos + char_len > input.size()) {
-                char_len = input.size() - pos;
+            uint32_t cp = '?';
+            if ((c0 & 0x80U) == 0) {
+                cp = c0;
+            } else if ((c0 & 0xE0U) == 0xC0U && pos + 1 < input.size()) {
+                char_len = 2;
+                cp = ((c0 & 0x1FU) << 6) |
+                     (static_cast<unsigned char>(input[pos + 1]) & 0x3FU);
+            } else if ((c0 & 0xF0U) == 0xE0U && pos + 2 < input.size()) {
+                char_len = 3;
+                cp = ((c0 & 0x0FU) << 12) |
+                     ((static_cast<unsigned char>(input[pos + 1]) & 0x3FU) << 6) |
+                     (static_cast<unsigned char>(input[pos + 2]) & 0x3FU);
+            } else if ((c0 & 0xF8U) == 0xF0U && pos + 3 < input.size()) {
+                char_len = 4;
+                cp = ((c0 & 0x07U) << 18) |
+                     ((static_cast<unsigned char>(input[pos + 1]) & 0x3FU) << 12) |
+                     ((static_cast<unsigned char>(input[pos + 2]) & 0x3FU) << 6) |
+                     (static_cast<unsigned char>(input[pos + 3]) & 0x3FU);
             }
 
-            std::string candidate =
-                input.substr(line_start, (pos + char_len) - line_start);
-            if (canvas.MeasureUtf8(candidate.c_str(), font) > max_width &&
-                last_fit > line_start) {
+            const int adv = canvas.MeasureCodepoint(cp, font);
+            if (line_width + adv > max_width && pos > line_start) {
                 break;
             }
+            line_width += adv;
             pos += char_len;
-            last_fit = pos;
-            chunk = std::move(candidate);
-            if (canvas.MeasureUtf8(chunk.c_str(), font) > max_width) {
+            if (line_width >= max_width) {
                 break;
             }
         }
-        out->push_back(chunk);
+        out->push_back(input.substr(line_start, pos - line_start));
     }
 }
 

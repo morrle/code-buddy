@@ -16,16 +16,18 @@
 uint8_t Note4SysMetricsSampler::SampleCpuPercent() {
 #if configGENERATE_RUN_TIME_STATS
     const UBaseType_t task_count = uxTaskGetNumberOfTasks();
-    std::vector<TaskStatus_t> tasks(task_count + 4);
+    if (task_buf_.size() < static_cast<size_t>(task_count) + 4U) {
+        task_buf_.resize(static_cast<size_t>(task_count) + 4U);
+    }
     uint32_t total_runtime = 0;
     const UBaseType_t populated =
-        uxTaskGetSystemState(tasks.data(), tasks.size(), &total_runtime);
+        uxTaskGetSystemState(task_buf_.data(), task_buf_.size(), &total_runtime);
 
     uint32_t idle_runtime = 0;
     for (UBaseType_t i = 0; i < populated; ++i) {
-        if (tasks[i].pcTaskName != nullptr &&
-            std::strncmp(tasks[i].pcTaskName, "IDLE", 4) == 0) {
-            idle_runtime += tasks[i].ulRunTimeCounter;
+        if (task_buf_[i].pcTaskName != nullptr &&
+            std::strncmp(task_buf_[i].pcTaskName, "IDLE", 4) == 0) {
+            idle_runtime += task_buf_[i].ulRunTimeCounter;
         }
     }
 
@@ -36,8 +38,11 @@ uint8_t Note4SysMetricsSampler::SampleCpuPercent() {
         const uint32_t d_idle = idle_runtime - prev_idle_ticks_;
         if (d_total > 0) {
             const uint32_t busy = (d_total > d_idle) ? (d_total - d_idle) : 0;
-            const uint32_t pct = (busy * 100U + d_total / 2U) / d_total;
-            last_cpu_percent_ = static_cast<uint8_t>(std::min<uint32_t>(pct, 100U));
+            // Use 64-bit arithmetic so busy * 100 never overflows uint32_t after
+            // long gaps between Minus-One Screen visits.
+            const uint64_t pct =
+                (static_cast<uint64_t>(busy) * 100ULL + d_total / 2ULL) / d_total;
+            last_cpu_percent_ = static_cast<uint8_t>(std::min<uint64_t>(pct, 100ULL));
         }
     }
     prev_idle_ticks_ = idle_runtime;
@@ -47,6 +52,27 @@ uint8_t Note4SysMetricsSampler::SampleCpuPercent() {
 #else
     return 0;
 #endif
+}
+
+void Note4SysMetricsSampler::EnsureStaticDiskInfo() {
+    if (static_disk_cached_) {
+        return;
+    }
+    esp_flash_get_size(nullptr, &cached_flash_bytes_);
+    cached_base_used_bytes_ = 64U * 1024U;  // Bootloader + partition table + otadata
+
+    const esp_partition_t* running = esp_ota_get_running_partition();
+    if (running != nullptr) {
+        const esp_partition_pos_t pos = {
+            .offset = running->address,
+            .size = running->size,
+        };
+        esp_image_metadata_t meta = {};
+        if (esp_image_get_metadata(&pos, &meta) == ESP_OK) {
+            cached_base_used_bytes_ += meta.image_len;
+        }
+    }
+    static_disk_cached_ = true;
 }
 
 Note4SysMetrics Note4SysMetricsSampler::Sample(ZectrixBoard& board) {
@@ -68,28 +94,15 @@ Note4SysMetrics Note4SysMetricsSampler::Sample(ZectrixBoard& board) {
             ? static_cast<uint8_t>(std::min<size_t>(100, (sram_used * 100) / sram_total))
             : 0;
 
-    // 3. Disk / Flash utilization (bootloader + running app binary + NVS vs 16MB Flash)
-    uint32_t flash_bytes = 16U * 1024U * 1024U;
-    esp_flash_get_size(nullptr, &flash_bytes);
-    uint32_t used_bytes = 64U * 1024U;  // Bootloader + partition table + otadata
-
-    const esp_partition_t* running = esp_ota_get_running_partition();
-    if (running != nullptr) {
-        const esp_partition_pos_t pos = {
-            .offset = running->address,
-            .size = running->size,
-        };
-        esp_image_metadata_t meta = {};
-        if (esp_image_get_metadata(&pos, &meta) == ESP_OK) {
-            used_bytes += meta.image_len;
-        }
-    }
+    // 3. Disk / Flash utilization (cached static firmware + live NVS entries)
+    EnsureStaticDiskInfo();
+    uint32_t used_bytes = cached_base_used_bytes_;
     nvs_stats_t nvs_stats = {};
     if (nvs_get_stats(nullptr, &nvs_stats) == ESP_OK) {
         used_bytes += static_cast<uint32_t>(nvs_stats.used_entries) * 32U;
     }
 
-    m.disk_total_kb = flash_bytes / 1024U;
+    m.disk_total_kb = cached_flash_bytes_ / 1024U;
     m.disk_used_kb = std::min(used_bytes / 1024U, m.disk_total_kb);
     m.disk_percent =
         m.disk_total_kb > 0

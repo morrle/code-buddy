@@ -39,6 +39,9 @@ Note4PluginManager::Note4PluginManager(const char* storage_dir)
 
 Note4PluginManager::~Note4PluginManager() {
 #ifndef NOTE4_PLUGIN_HOST_BUILD
+    std::lock_guard<std::mutex> lock(mutex_);
+    bound_slots_.clear();
+    slots_.clear();
     if (mounted_) {
         esp_vfs_spiffs_unregister("assets");
         mounted_ = false;
@@ -130,54 +133,81 @@ void Note4PluginManager::RecoverInterruptedBackups() {
     }
 }
 
-void Note4PluginManager::RefreshSlotIndices() {
+void Note4PluginManager::RefreshSlotIndicesLocked() {
     for (size_t i = 0; i < slots_.size(); ++i) {
         slots_[i]->SetSlotIndex(i);
     }
 }
 
-esp_err_t Note4PluginManager::Init() {
-#ifndef NOTE4_PLUGIN_HOST_BUILD
-    if (!mounted_) {
-        esp_vfs_spiffs_conf_t conf = {};
-        conf.base_path = storage_dir_.c_str();
-        conf.partition_label = "assets";
-        conf.max_files = 8;
-        conf.format_if_mount_failed = true;
-        esp_err_t err = esp_vfs_spiffs_register(&conf);
-        if (err != ESP_OK) {
-            ESP_LOGE(kTag, "SPIFFS mount failed: %s", esp_err_to_name(err));
-            return err;
-        }
-        mounted_ = true;
+void Note4PluginManager::NotifyChanged() {
+    std::function<void()> cb;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        cb = on_changed_;
     }
-#endif
+    if (cb) {
+        cb();
+    }
+}
 
-    RecoverInterruptedBackups();
-    slots_.clear();
-
-    for (size_t i = 0; i < note4_plugin::kMaxDesktopSlots; ++i) {
-        const std::string path = SlotPath(i, "n4p");
-        std::vector<uint8_t> raw;
-        if (ReadFile(path, &raw) != ESP_OK) {
-            continue;
-        }
-        auto plugin = std::make_unique<Note4DesktopPlugin>();
-        plugin->SetHostContext(last_ctx_);
-        std::string err_msg;
-        if (plugin->LoadFromPackage(raw.data(), raw.size(), &err_msg) == ESP_OK) {
-            plugin->RestoreCachedData();
-            slots_.push_back(std::move(plugin));
-        } else {
+esp_err_t Note4PluginManager::Init() {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
 #ifndef NOTE4_PLUGIN_HOST_BUILD
-            ESP_LOGW(kTag, "ignoring invalid plugin %s: %s",
-                     path.c_str(), err_msg.c_str());
-#endif
+        if (!mounted_) {
+            esp_vfs_spiffs_conf_t conf = {};
+            conf.base_path = storage_dir_.c_str();
+            conf.partition_label = "assets";
+            conf.max_files = 8;
+            conf.format_if_mount_failed = true;
+            esp_err_t err = esp_vfs_spiffs_register(&conf);
+            if (err != ESP_OK) {
+                ESP_LOGE(kTag, "SPIFFS mount failed: %s", esp_err_to_name(err));
+                return err;
+            }
+            mounted_ = true;
         }
+#endif
+
+        RecoverInterruptedBackups();
+        slots_.clear();
+
+        for (size_t i = 0; i < note4_plugin::kMaxDesktopSlots; ++i) {
+            const std::string path = SlotPath(i, "n4p");
+            std::vector<uint8_t> raw;
+            if (ReadFile(path, &raw) != ESP_OK) {
+                continue;
+            }
+            auto plugin = std::make_shared<Note4DesktopPlugin>();
+            plugin->SetHostContext(last_ctx_);
+            std::string err_msg;
+            if (plugin->LoadFromPackage(raw.data(), raw.size(), &err_msg) == ESP_OK) {
+                const size_t compacted_slot = slots_.size();
+                if (compacted_slot != i) {
+                    // Compact any gap left by a missing/corrupt lower slot so
+                    // slot_k.n4p always matches slots_[k].
+                    const std::string target = SlotPath(compacted_slot, "n4p");
+                    if (FileExists(target)) {
+                        std::remove(target.c_str());
+                    }
+                    std::rename(path.c_str(), target.c_str());
+                }
+                plugin->RestoreCachedData();
+                slots_.push_back(std::move(plugin));
+            } else {
+#ifndef NOTE4_PLUGIN_HOST_BUILD
+                ESP_LOGW(kTag, "removing invalid plugin %s: %s",
+                         path.c_str(), err_msg.c_str());
+#endif
+                std::remove(path.c_str());
+            }
+        }
+
+        RefreshSlotIndicesLocked();
     }
 
     // First boot or corrupt slot 0: automatically install factory Desktop 1 (.n4p).
-    if (slots_.empty()) {
+    if (Count() == 0) {
         std::string err_msg;
         esp_err_t err = AddPlugin(
             note4_default_plugins::kDesktop1WeatherN4p,
@@ -192,55 +222,67 @@ esp_err_t Note4PluginManager::Init() {
         }
     }
 
-    RefreshSlotIndices();
     return ESP_OK;
 }
 
 esp_err_t Note4PluginManager::AddPlugin(const uint8_t* pkg_data, size_t pkg_len,
                                         size_t* out_slot_index,
                                         std::string* out_error) {
-    if (slots_.size() >= note4_plugin::kMaxDesktopSlots) {
-        SetErr(out_error, "maximum desktop plugin slots reached");
-        return ESP_ERR_NO_MEM;
+    Note4PluginHostContext ctx_copy;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (slots_.size() >= note4_plugin::kMaxDesktopSlots) {
+            SetErr(out_error, "maximum desktop plugin slots reached");
+            return ESP_ERR_NO_MEM;
+        }
+        ctx_copy = last_ctx_;
     }
 
-    // Stage 1: Validate & sandbox dry-run render BEFORE touching storage.
-    auto candidate = std::make_unique<Note4DesktopPlugin>();
-    candidate->SetHostContext(last_ctx_);
+    // Stage 1: Validate & sandbox dry-run render BEFORE touching storage or holding lock.
+    auto candidate = std::make_shared<Note4DesktopPlugin>();
+    candidate->SetHostContext(ctx_copy);
     esp_err_t err = candidate->LoadFromPackage(pkg_data, pkg_len, out_error);
     if (err != ESP_OK) {
         return err;
     }
 
-    // Stage 2: Atomic write + readback verify to .tmp, then commit to .n4p.
-    const size_t new_slot = slots_.size();
-    const std::string tmp_path = SlotPath(new_slot, "tmp");
-    const std::string live_path = SlotPath(new_slot, "n4p");
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (slots_.size() >= note4_plugin::kMaxDesktopSlots) {
+            SetErr(out_error, "maximum desktop plugin slots reached");
+            return ESP_ERR_NO_MEM;
+        }
 
-    err = WriteAndVerifyFile(tmp_path, pkg_data, pkg_len);
-    if (err != ESP_OK) {
-        SetErr(out_error, "flash write/verify failed; add rolled back");
-        return err;
+        // Stage 2: Atomic write + readback verify to .tmp, then commit to .n4p.
+        const size_t new_slot = slots_.size();
+        const std::string tmp_path = SlotPath(new_slot, "tmp");
+        const std::string live_path = SlotPath(new_slot, "n4p");
+
+        err = WriteAndVerifyFile(tmp_path, pkg_data, pkg_len);
+        if (err != ESP_OK) {
+            SetErr(out_error, "flash write/verify failed; add rolled back");
+            return err;
+        }
+
+        if (FileExists(live_path)) {
+            std::remove(live_path.c_str());
+        }
+        if (std::rename(tmp_path.c_str(), live_path.c_str()) != 0) {
+            std::remove(tmp_path.c_str());
+            SetErr(out_error, "atomic commit rename failed; add rolled back");
+            return ESP_FAIL;
+        }
+
+        candidate->SetHostContext(last_ctx_);
+        candidate->RestoreCachedData();
+        candidate->SetSlotIndex(new_slot);
+        slots_.push_back(std::move(candidate));
+        if (out_slot_index != nullptr) {
+            *out_slot_index = new_slot;
+        }
     }
 
-    if (FileExists(live_path)) {
-        std::remove(live_path.c_str());
-    }
-    if (std::rename(tmp_path.c_str(), live_path.c_str()) != 0) {
-        std::remove(tmp_path.c_str());
-        SetErr(out_error, "atomic commit rename failed; add rolled back");
-        return ESP_FAIL;
-    }
-
-    candidate->RestoreCachedData();
-    candidate->SetSlotIndex(new_slot);
-    slots_.push_back(std::move(candidate));
-    if (out_slot_index != nullptr) {
-        *out_slot_index = new_slot;
-    }
-    if (on_changed_) {
-        on_changed_();
-    }
+    NotifyChanged();
     return ESP_OK;
 }
 
@@ -248,101 +290,127 @@ esp_err_t Note4PluginManager::ReplacePlugin(size_t slot_index,
                                             const uint8_t* pkg_data,
                                             size_t pkg_len,
                                             std::string* out_error) {
-    if (slot_index >= slots_.size()) {
-        SetErr(out_error, "desktop slot index out of range");
-        return ESP_ERR_INVALID_ARG;
+    Note4PluginHostContext ctx_copy;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (slot_index >= slots_.size()) {
+            SetErr(out_error, "desktop slot index out of range");
+            return ESP_ERR_INVALID_ARG;
+        }
+        ctx_copy = last_ctx_;
     }
 
     // Stage 1: Validate candidate & dry-run render in memory FIRST.
-    auto candidate = std::make_unique<Note4DesktopPlugin>();
-    candidate->SetHostContext(last_ctx_);
+    auto candidate = std::make_shared<Note4DesktopPlugin>();
+    candidate->SetHostContext(ctx_copy);
     esp_err_t err = candidate->LoadFromPackage(pkg_data, pkg_len, out_error);
     if (err != ESP_OK) {
         return err;  // Previous plugin remains 100% untouched.
     }
 
-    const std::string live_path = SlotPath(slot_index, "n4p");
-    const std::string tmp_path = SlotPath(slot_index, "tmp");
-    const std::string bak_path = SlotPath(slot_index, "bak");
-
-    // Stage 2: Write & verify candidate to .tmp.
-    err = WriteAndVerifyFile(tmp_path, pkg_data, pkg_len);
-    if (err != ESP_OK) {
-        SetErr(out_error, "staged write failed; previous desktop preserved");
-        return err;
-    }
-
-    // Stage 3: Backup existing .n4p -> .bak, then swap .tmp -> .n4p.
-    if (FileExists(bak_path)) {
-        std::remove(bak_path.c_str());
-    }
-    const bool had_backup =
-        FileExists(live_path) && (std::rename(live_path.c_str(), bak_path.c_str()) == 0);
-
-    if (std::rename(tmp_path.c_str(), live_path.c_str()) != 0) {
-        std::remove(tmp_path.c_str());
-        if (had_backup) {
-            std::rename(bak_path.c_str(), live_path.c_str());
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (slot_index >= slots_.size()) {
+            SetErr(out_error, "desktop slot index out of range");
+            return ESP_ERR_INVALID_ARG;
         }
-        SetErr(out_error, "commit swap failed; rolled back to previous desktop");
-        return ESP_FAIL;
-    }
 
-    // Stage 4: Reload from committed file to prove persisted image is healthy!
-    std::vector<uint8_t> committed_bytes;
-    auto verified = std::make_unique<Note4DesktopPlugin>();
-    verified->SetHostContext(last_ctx_);
-    if (ReadFile(live_path, &committed_bytes) != ESP_OK ||
-        verified->LoadFromPackage(committed_bytes.data(),
-                                  committed_bytes.size(), out_error) != ESP_OK) {
-        // Automatic rollback to .bak!
-        std::remove(live_path.c_str());
-        if (had_backup) {
-            std::rename(bak_path.c_str(), live_path.c_str());
+        const std::string live_path = SlotPath(slot_index, "n4p");
+        const std::string tmp_path = SlotPath(slot_index, "tmp");
+        const std::string bak_path = SlotPath(slot_index, "bak");
+
+        // Stage 2: Write & verify candidate to .tmp.
+        err = WriteAndVerifyFile(tmp_path, pkg_data, pkg_len);
+        if (err != ESP_OK) {
+            SetErr(out_error, "staged write failed; previous desktop preserved");
+            return err;
         }
-        SetErr(out_error, "post-commit verification failed; rolled back");
-        return ESP_FAIL;
+
+        // Stage 3: Backup existing .n4p -> .bak, then swap .tmp -> .n4p.
+        if (FileExists(bak_path)) {
+            std::remove(bak_path.c_str());
+        }
+        const bool had_backup =
+            FileExists(live_path) &&
+            (std::rename(live_path.c_str(), bak_path.c_str()) == 0);
+
+        if (std::rename(tmp_path.c_str(), live_path.c_str()) != 0) {
+            std::remove(tmp_path.c_str());
+            if (had_backup) {
+                std::rename(bak_path.c_str(), live_path.c_str());
+            }
+            SetErr(out_error, "commit swap failed; rolled back to previous desktop");
+            return ESP_FAIL;
+        }
+
+        // Stage 4: Fast byte-identity readback after rename (avoids redundant
+        // second JSON parse + 15 KB dry-run render since Stage 1 already passed).
+        std::vector<uint8_t> committed_bytes;
+        if (ReadFile(live_path, &committed_bytes) != ESP_OK ||
+            committed_bytes.size() != pkg_len ||
+            std::memcmp(committed_bytes.data(), pkg_data, pkg_len) != 0) {
+            std::remove(live_path.c_str());
+            if (had_backup) {
+                std::rename(bak_path.c_str(), live_path.c_str());
+            }
+            SetErr(out_error, "post-commit verification failed; rolled back");
+            return ESP_FAIL;
+        }
+
+        // Stage 5: Commit succeeded — remove backup and swap live slot!
+        // Note: any plugin currently referenced by PageManager/SyncManager stays
+        // alive in bound_slots_ until the main loop executes BindToManagers().
+        if (had_backup) {
+            std::remove(bak_path.c_str());
+        }
+        candidate->SetHostContext(last_ctx_);
+        candidate->RestoreCachedData();
+        candidate->SetSlotIndex(slot_index);
+        slots_[slot_index] = std::move(candidate);
     }
 
-    // Stage 5: Commit succeeded — remove backup and swap live slot!
-    if (had_backup) {
-        std::remove(bak_path.c_str());
-    }
-    verified->RestoreCachedData();
-    verified->SetSlotIndex(slot_index);
-    slots_[slot_index] = std::move(verified);
-    if (on_changed_) {
-        on_changed_();
-    }
+    NotifyChanged();
     return ESP_OK;
 }
 
 esp_err_t Note4PluginManager::RemovePlugin(size_t slot_index,
                                            std::string* out_error) {
-    if (slots_.size() <= 1) {
-        SetErr(out_error, "cannot remove the last active desktop");
-        return ESP_ERR_INVALID_STATE;
-    }
-    if (slot_index >= slots_.size()) {
-        SetErr(out_error, "desktop slot index out of range");
-        return ESP_ERR_INVALID_ARG;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (slots_.size() <= 1) {
+            SetErr(out_error, "cannot remove the last active desktop");
+            return ESP_ERR_INVALID_STATE;
+        }
+        if (slot_index >= slots_.size()) {
+            SetErr(out_error, "desktop slot index out of range");
+            return ESP_ERR_INVALID_ARG;
+        }
+
+        const std::string target_path = SlotPath(slot_index, "n4p");
+        if (FileExists(target_path) && std::remove(target_path.c_str()) != 0) {
+            SetErr(out_error, "failed to remove plugin file from storage");
+            return ESP_FAIL;
+        }
+        for (size_t i = slot_index + 1; i < slots_.size(); ++i) {
+            const std::string src = SlotPath(i, "n4p");
+            const std::string dst = SlotPath(i - 1, "n4p");
+            if (FileExists(src) && std::rename(src.c_str(), dst.c_str()) != 0) {
+#ifndef NOTE4_PLUGIN_HOST_BUILD
+                ESP_LOGW(kTag, "failed to compact %s -> %s",
+                         src.c_str(), dst.c_str());
+#endif
+            }
+        }
+        slots_.erase(slots_.begin() + static_cast<std::ptrdiff_t>(slot_index));
+        RefreshSlotIndicesLocked();
     }
 
-    std::remove(SlotPath(slot_index, "n4p").c_str());
-    for (size_t i = slot_index + 1; i < slots_.size(); ++i) {
-        std::rename(SlotPath(i, "n4p").c_str(),
-                    SlotPath(i - 1, "n4p").c_str());
-    }
-    slots_.erase(slots_.begin() + static_cast<std::ptrdiff_t>(slot_index));
-    RefreshSlotIndices();
-    if (on_changed_) {
-        on_changed_();
-    }
+    NotifyChanged();
     return ESP_OK;
 }
 
 esp_err_t Note4PluginManager::RestoreFactoryDesktop1(std::string* out_error) {
-    if (slots_.empty()) {
+    if (Count() == 0) {
         return AddPlugin(note4_default_plugins::kDesktop1WeatherN4p,
                          sizeof(note4_default_plugins::kDesktop1WeatherN4p),
                          nullptr, out_error);
@@ -353,8 +421,13 @@ esp_err_t Note4PluginManager::RestoreFactoryDesktop1(std::string* out_error) {
 }
 
 void Note4PluginManager::UpdateHostContext(const Note4PluginHostContext& ctx) {
-    last_ctx_ = ctx;
-    for (auto& p : slots_) {
+    std::vector<std::shared_ptr<Note4DesktopPlugin>> snapshot;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        last_ctx_ = ctx;
+        snapshot = slots_;
+    }
+    for (auto& p : snapshot) {
         p->SetHostContext(ctx);
     }
 }
@@ -365,12 +438,18 @@ void Note4PluginManager::BindToManagers(
     const size_t prev_active = page_mgr.ActiveIndex();
     const bool was_minus_one = page_mgr.IsShowingMinusOne();
 
+    std::vector<std::shared_ptr<Note4DesktopPlugin>> new_bound;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        new_bound = slots_;
+    }
+
     page_mgr.ClearPages();
-    for (auto& p : slots_) {
+    for (auto& p : new_bound) {
         page_mgr.RegisterPage(p.get());
     }
-    if (!slots_.empty()) {
-        page_mgr.SetActiveIndex(std::min(prev_active, slots_.size() - 1));
+    if (!new_bound.empty()) {
+        page_mgr.SetActiveIndex(std::min(prev_active, new_bound.size() - 1));
     }
     if (was_minus_one) {
         page_mgr.ShowMinusOne();
@@ -380,16 +459,32 @@ void Note4PluginManager::BindToManagers(
     for (Note4SyncProvider* sys : system_providers) {
         sync_mgr.RegisterProvider(sys);
     }
-    for (auto& p : slots_) {
+    for (auto& p : new_bound) {
         sync_mgr.RegisterProvider(p.get());
+    }
+
+    // Only drop previous plugin instances AFTER PageManager and SyncManager
+    // no longer hold raw pointers to them.
+    std::vector<std::shared_ptr<Note4DesktopPlugin>> retired;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        retired = std::move(bound_slots_);
+        bound_slots_ = std::move(new_bound);
     }
 }
 
-Note4DesktopPlugin* Note4PluginManager::At(size_t index) const {
-    return (index < slots_.size()) ? slots_[index].get() : nullptr;
+size_t Note4PluginManager::Count() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return slots_.size();
+}
+
+std::shared_ptr<Note4DesktopPlugin> Note4PluginManager::At(size_t index) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return (index < slots_.size()) ? slots_[index] : nullptr;
 }
 
 std::vector<Note4PluginSlotInfo> Note4PluginManager::ListSlots() const {
+    std::lock_guard<std::mutex> lock(mutex_);
     std::vector<Note4PluginSlotInfo> list;
     list.reserve(slots_.size());
     for (size_t i = 0; i < slots_.size(); ++i) {

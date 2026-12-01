@@ -7,8 +7,6 @@ idf_component_register(
     REQUIRES
         json
         spiffs
-        esp_http_client
-        mbedtls
         note4_config
         note4_ui
         note4_net

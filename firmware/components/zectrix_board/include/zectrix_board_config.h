@@ -3,7 +3,7 @@
 
 #include "driver/gpio.h"
 
-// I2C0 shared by PCF8563 RTC (0x51), NFC (0x55, powered off), ES8311 (unused)
+// I2C0 shared by PCF8563 RTC (0x51), ES8311 audio codec (0x18), NFC (0x55, powered off)
 #define ZECTRIX_I2C_SDA GPIO_NUM_47
 #define ZECTRIX_I2C_SCL GPIO_NUM_48
 

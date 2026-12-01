@@ -34,7 +34,8 @@ bool ParseHttpDateToUtcEpoch(const char* date_hdr, time_t* out_epoch) {
                     dow, &day, mon_str, &year, &hour, &min, &sec) != 7) {
         return false;
     }
-    if (year < kMinValidYear || year > 2099) {
+    if (year < kMinValidYear || year > 2099 || day < 1 || day > 31 ||
+        hour < 0 || hour > 23 || min < 0 || min > 59 || sec < 0 || sec > 60) {
         return false;
     }
     static constexpr const char* kMonths[12] = {
@@ -145,6 +146,7 @@ esp_err_t SyncSntpAndSaveRtc(RtcPcf8563* rtc, int timeout_ms) {
     if (esp_sntp_enabled()) {
         esp_sntp_stop();
     }
+    sntp_set_sync_status(SNTP_SYNC_STATUS_RESET);
     esp_sntp_setoperatingmode(ESP_SNTP_OPMODE_POLL);
     esp_sntp_setservername(0, "ntp.aliyun.com");
     esp_sntp_setservername(1, "cn.pool.ntp.org");

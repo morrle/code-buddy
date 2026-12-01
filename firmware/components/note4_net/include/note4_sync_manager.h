@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <string>
 #include <vector>
 
 #include "esp_err.h"
@@ -38,6 +39,9 @@ public:
         return true;
     }
 
+    // Whether this provider fetches weather data (used by CLI `refresh --target weather`).
+    virtual bool HasWeatherData() const { return false; }
+
     // Perform one network sync attempt within timeout_ms.
     virtual esp_err_t Sync(const Note4Config& config, int timeout_ms) = 0;
 };
@@ -47,12 +51,15 @@ struct Note4SyncReport {
     bool wifi_connected = false;
     size_t providers_total = 0;
     size_t providers_succeeded = 0;
+    std::vector<std::string> synced_provider_ids;
     WifiIconState final_wifi_icon = WifiIconState::kOff;
     char summary[80] = {};
 };
 
 using Note4SyncProgressCb =
     std::function<void(const char* message, WifiIconState wifi_icon)>;
+using Note4SyncProviderFilter =
+    std::function<bool(const Note4SyncProvider& provider)>;
 
 class Note4SyncManager {
 public:
@@ -66,12 +73,15 @@ public:
     void RegisterProvider(Note4SyncProvider* provider);
     size_t ProviderCount() const { return providers_.size(); }
 
-    // Run full network sync with unified 3-attempt (5s/10s/15s) retry policy.
-    // manual_trigger=true: invoked from Settings "立即同步" or OK button.
+    // Run full or filtered network sync with unified 3-attempt (5s/10s/15s) retry policy.
+    // manual_trigger=true: invoked from Settings "立即同步", OK button, or CLI refresh.
     // manual_trigger=false: background periodic sync.
+    // keep_wifi_connected=true: do not drop Wi-Fi after sync (e.g. while CLI HTTP is active).
     Note4SyncReport SyncAll(const Note4Config& config,
                             bool manual_trigger = false,
-                            Note4SyncProgressCb on_progress = nullptr);
+                            Note4SyncProgressCb on_progress = nullptr,
+                            Note4SyncProviderFilter provider_filter = nullptr,
+                            bool keep_wifi_connected = false);
 
 private:
     Note4WifiManager* wifi_ = nullptr;

@@ -17,7 +17,7 @@
 
 **code-buddy** 是一套面向 **Zectrix Note 4**（`ESP32-S3` + 4.2 英寸 `400×300` 黑白 `SSD2683` 墨水屏）打造的低功耗开源固件与桌面插件平台。它将桌面墨水屏设备变成可自由定制的开发者桌面伴侣，支持单文件热插拔桌面插件（`.n4p`）、永久保留的负一屏（系统监控 / 实时文本流终端）、弱网自动重试同步与整点语音播报。
 
-> **配套 CLI 即将加入**：后续将在本仓库以子项目形式集成 Rust 配套 CLI，用于向负一屏推送实时日志/网络文本流，以及一键推送新增/替换 `.n4p` 桌面插件。
+> **已内置 Rust 配套 CLI**：详见 [`cli/`](./cli/README.md)，支持蓝牙 BLE、Wi-Fi（mDNS + HTTP/WebSocket）与 USB 串口三通道连接，可向负一屏推流、管理 `.n4p` 桌面插件、远程配网/定位及备份固件。
 
 ---
 
@@ -64,10 +64,12 @@ code-buddy/
 │   │   ├── note4_ui/                      # 1bpp 画布、位图字库、农历、状态栏、负一屏、设置页
 │   │   ├── note4_net/                     # Wi-Fi 管理、SNTP/HTTPS 校时、天气/谨言与统一同步管理
 │   │   ├── note4_plugins/                 # .n4p 格式定义、声明式插件运行时与事务管理器
+│   │   ├── note4_cli/                     # USB @CB1:、Wi-Fi HTTP/WS + mDNS、BLE GATT RPC 服务端
 │   │   └── esp_codec_dev/                 # 内置 ES8311 音频编解码驱动组件
 │   └── tools/
 │       ├── generate_ui_assets.py          # 位图字库与天气图标生成脚本
 │       └── generate_voice_assets.py       # 整点语音 IMA-ADPCM 资源生成脚本
+├── cli/                                   # Rust 配套命令行工具（macOS & Windows，BLE/Wi-Fi/USB）
 ├── plugins/                               # 独立桌面插件工作区
 │   ├── README.md                          # 插件编写、打包与回退机制说明
 │   ├── desktop1_weather/                  # 默认桌面 1 源码（manifest.json）
@@ -180,7 +182,7 @@ python3 plugins/tools/pack_plugin.py --verify plugins/dist/desktop1_weather.n4p
 - [x] 统一网络同步与弱网三次重试（SNTP 校时 + 天气 + 在线谨言）
 - [x] 永久负一屏（系统资源监控 + UTF-8 实时文本流视图）
 - [x] 单文件 `.n4p` 桌面插件运行时与事务回退管理器
-- [ ] Rust 配套 CLI 子项目（`.n4p` 插件推送新增/替换、实时日志与 WebSocket/HTTP 文本流推送、设备诊断）
+- [x] Rust 配套 CLI 子项目（通过 BLE / Wi-Fi / USB 推送新增/替换 `.n4p` 插件、实时日志与 WebSocket/HTTP 文本流推送、设备诊断与固件备份）
 - [ ] 更多社区桌面插件（番茄钟、GitHub/CI 状态看板、日程待办）
 - [ ] OTA 无线固件升级
 

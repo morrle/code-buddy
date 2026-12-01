@@ -1,17 +1,20 @@
 #ifndef NOTE4_PLUGIN_RUNTIME_H_
 #define NOTE4_PLUGIN_RUNTIME_H_
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <ctime>
 #include <map>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "cJSON.h"
 #include "esp_err.h"
 #include "note4_config.h"
+#include "note4_data_types.h"
 #include "note4_page.h"
 #include "note4_plugin_format.h"
 #include "note4_sync_manager.h"
@@ -40,8 +43,12 @@ public:
                               std::string* out_error = nullptr);
 
     void SetHostContext(const Note4PluginHostContext& ctx);
-    void SetSlotIndex(size_t slot_index) { slot_index_ = slot_index; }
-    size_t SlotIndex() const { return slot_index_; }
+    void SetSlotIndex(size_t slot_index) {
+        slot_index_.store(slot_index, std::memory_order_release);
+    }
+    size_t SlotIndex() const {
+        return slot_index_.load(std::memory_order_acquire);
+    }
 
     const char* version() const { return version_.c_str(); }
     const char* author() const { return author_.c_str(); }
@@ -56,10 +63,17 @@ public:
     // Note4SyncProvider interface
     const char* display_name() const override { return name_.c_str(); }
     bool ShouldSync(const Note4Config& config) const override;
+    bool HasWeatherData() const override {
+        return HasDataSourceType("open_meteo_weather");
+    }
     esp_err_t Sync(const Note4Config& config, int timeout_ms) override;
 
     // Restore cached data (weather/quote/generic) from NVS after loading.
     void RestoreCachedData();
+
+    // Introspection helpers for targeted CLI refresh (e.g. target="weather").
+    bool HasDataSourceType(const char* type) const;
+    Note4WeatherSnapshot LastWeather() const;
 
 private:
     struct BundledAsset {
@@ -82,18 +96,20 @@ private:
     };
 
     void Reset();
-    void ApplyWeatherSnapshotLocked(const struct Note4WeatherSnapshot& w);
-    void ApplyQuoteSnapshotLocked(const struct Note4QuoteSnapshot& q);
+    void ApplyWeatherSnapshotLocked(const Note4WeatherSnapshot& w);
+    void ApplyQuoteSnapshotLocked(const Note4QuoteSnapshot& q);
     void BuildLiveVarsLocked(std::map<std::string, std::string>* out_vars) const;
-    std::string ExpandTemplate(const char* tmpl,
+    std::string ExpandTemplate(std::string_view tmpl,
                                const std::map<std::string, std::string>& vars) const;
     const Note4BitmapFont& ResolveFont(const char* font_name) const;
     void ExecuteLayoutArray(Note4Canvas& canvas, const Note4Rect& rect,
                             const cJSON* array,
-                            const std::map<std::string, std::string>& vars) const;
+                            const std::map<std::string, std::string>& vars,
+                            int depth) const;
     void ExecuteDrawOp(Note4Canvas& canvas, const Note4Rect& rect,
                        const cJSON* node,
-                       const std::map<std::string, std::string>& vars) const;
+                       const std::map<std::string, std::string>& vars,
+                       int depth) const;
     const BundledAsset* FindAsset(const char* name) const;
     esp_err_t SyncGenericHttpJson(const DataSourceDef& ds,
                                   const Note4Config& config, int timeout_ms);
@@ -105,13 +121,14 @@ private:
     std::string author_;
     uint32_t package_crc32_ = 0;
     size_t package_size_ = 0;
-    size_t slot_index_ = 0;
+    std::atomic<size_t> slot_index_{0};
 
     cJSON* manifest_root_ = nullptr;
     const cJSON* layout_array_ = nullptr;  // Owned by manifest_root_
     std::vector<DataSourceDef> data_sources_;
     std::vector<BundledAsset> assets_;
     std::map<std::string, std::string> vars_;
+    Note4WeatherSnapshot last_weather_ = {};
     Note4PluginHostContext host_ctx_ = {};
 };
 

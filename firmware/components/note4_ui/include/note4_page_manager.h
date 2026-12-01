@@ -1,6 +1,7 @@
 #ifndef NOTE4_PAGE_MANAGER_H_
 #define NOTE4_PAGE_MANAGER_H_
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -22,7 +23,8 @@ public:
     void SetMinusOnePage(Note4Page* page) { minus_one_page_ = page; }
     bool HasMinusOnePage() const { return minus_one_page_ != nullptr; }
     bool IsShowingMinusOne() const {
-        return showing_minus_one_ && minus_one_page_ != nullptr;
+        return showing_minus_one_.load(std::memory_order_acquire) &&
+               minus_one_page_ != nullptr;
     }
     bool ShowMinusOne();
     bool ExitMinusOne();
@@ -32,12 +34,12 @@ public:
     void RegisterPage(Note4Page* page);
     Note4Page* PageAt(size_t index) const;
     size_t PageCount() const { return pages_.size(); }
-    size_t ActiveIndex() const { return active_index_; }
+    size_t ActiveIndex() const {
+        return active_index_.load(std::memory_order_acquire);
+    }
     Note4Page* ActivePage() const;
 
     bool SetActiveIndex(size_t index);
-    bool NextPage();
-    bool PrevPage();
 
     // Render full screen (top status bar + active page) and push full 1bpp refresh.
     esp_err_t RenderFull(StatusBarState status);
@@ -52,6 +54,8 @@ public:
     // Clear panel to pure white (e.g. before shutdown).
     esp_err_t ClearDisplay();
 
+    // Shared 1bpp framebuffer (reused by Settings UI to avoid duplicating 15 KB DRAM).
+    Note4Canvas* mutable_canvas() { return &canvas_; }
     const Note4Canvas& canvas() const { return canvas_; }
 
 private:
@@ -61,9 +65,9 @@ private:
 
     zectrix_epd_handle_t epd_ = nullptr;
     Note4Page* minus_one_page_ = nullptr;
-    bool showing_minus_one_ = false;
+    std::atomic<bool> showing_minus_one_{false};
     std::vector<Note4Page*> pages_;
-    size_t active_index_ = 0;
+    std::atomic<size_t> active_index_{0};
     bool has_base_frame_ = false;
     int partial_count_ = 0;
     Note4Canvas canvas_;

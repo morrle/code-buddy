@@ -23,6 +23,12 @@ constexpr int kNativeStride = kWidth / 4;
 constexpr size_t kMaxTransferSize = 1024;
 constexpr int64_t kExternalRefreshTimeoutUs = 5LL * 1000 * 1000;
 
+// Fast 4-bit 1bpp -> 8-bit 2bpp (bit i -> bit 2*i) expansion LUT for SSD2683 OTP.
+constexpr std::array<uint8_t, 16> kNibbleTo2bpp = {
+    0x00, 0x01, 0x04, 0x05, 0x10, 0x11, 0x14, 0x15,
+    0x40, 0x41, 0x44, 0x45, 0x50, 0x51, 0x54, 0x55,
+};
+
 class MutexGuard {
 public:
     explicit MutexGuard(SemaphoreHandle_t mutex) : mutex_(mutex) {
@@ -71,6 +77,7 @@ struct zectrix_epd_t {
     bool receive_mode = false;
     bool powered = false;
     bool controller_ready = false;
+    bool needs_reinit_before_refresh = false;
     bool internal_power_on = false;
     bool shadow_valid = false;
 
@@ -191,6 +198,7 @@ struct zectrix_epd_t {
         }
         esp_err_t err = ConfigureSpi(true);
         if (err != ESP_OK) {
+            ConfigureSpi(false);
             return err;
         }
         SetDc(1);
@@ -247,6 +255,9 @@ struct zectrix_epd_t {
         if (!powered) {
             return ESP_ERR_INVALID_STATE;
         }
+        if (controller_ready && !needs_reinit_before_refresh) {
+            return ESP_OK;
+        }
         // SSD2683 does not reliably accept a second refresh after its internal
         // power-off command without a fresh reset/OTP selection. The physical
         // image is retained, so this is also safe before a transition-based
@@ -256,6 +267,9 @@ struct zectrix_epd_t {
         esp_err_t err = HardwareReset();
         if (err == ESP_OK) {
             err = SelectOtp();
+        }
+        if (err == ESP_OK) {
+            needs_reinit_before_refresh = false;
         }
         return err;
     }
@@ -272,11 +286,18 @@ struct zectrix_epd_t {
         }
         powered = true;
         vTaskDelay(pdMS_TO_TICKS(10));
+        // Restore EPD logic lines after rail settles to avoid ESD back-powering.
+        gpio_pullup_en(config.pin_busy);
+        SetCs(1);
+        SetDc(1);
+        SetReset(1);
         err = HardwareReset();
         if (err == ESP_OK) {
             err = SelectOtp();
         }
-        if (err != ESP_OK) {
+        if (err == ESP_OK) {
+            needs_reinit_before_refresh = false;
+        } else {
             PowerOffLocked();
         }
         return err;
@@ -289,6 +310,12 @@ struct zectrix_epd_t {
             if (result == ESP_OK) result = SendData(0x00);
             if (result == ESP_OK) result = WaitBusy("power off");
         }
+        // Drive control lines LOW and disable BUSY pull-up before cutting VDD
+        // so logic pins never back-power the unpowered SSD2683 through ESD diodes.
+        SetCs(0);
+        SetDc(0);
+        SetReset(0);
+        gpio_pullup_dis(config.pin_busy);
         gpio_hold_dis(config.pin_power);
         const esp_err_t gpio_err = gpio_set_level(config.pin_power, 0);
         gpio_hold_en(config.pin_power);
@@ -297,6 +324,7 @@ struct zectrix_epd_t {
         }
         powered = false;
         controller_ready = false;
+        needs_reinit_before_refresh = false;
         internal_power_on = false;
         return result;
     }
@@ -351,6 +379,7 @@ struct zectrix_epd_t {
         if (err == ESP_OK) err = SendData(0x00);
         if (err == ESP_OK) err = WaitBusy("internal power off");
         internal_power_on = false;
+        needs_reinit_before_refresh = true;
         if (err != ESP_OK) {
             controller_ready = false;
         }
@@ -360,37 +389,40 @@ struct zectrix_epd_t {
     esp_err_t WriteOtpFrame(const uint8_t* framebuffer) {
         esp_err_t err = SetTemperatureForOtp();
         if (err == ESP_OK) err = SendCommand(0x10);
-        std::array<uint8_t, kNativeStride> line = {};
-        for (int y = 0; err == ESP_OK && y < kHeight; ++y) {
-            for (int source_byte = 0; source_byte < kBwStride; ++source_byte) {
-                const uint8_t input = framebuffer[static_cast<size_t>(y) * kBwStride +
-                                                  source_byte];
-                uint8_t first = 0;
-                uint8_t second = 0;
-                for (int bit = 0; bit < 8; ++bit) {
-                    const uint8_t pixel = static_cast<uint8_t>((input >> (7 - bit)) & 1U);
-                    if (bit < 4) {
-                        first |= static_cast<uint8_t>(pixel << (6 - bit * 2));
-                    } else {
-                        second |= static_cast<uint8_t>(pixel << (14 - bit * 2));
-                    }
+        constexpr int kBatchRows = static_cast<int>(kMaxTransferSize / kNativeStride);
+        std::array<uint8_t, kBatchRows * kNativeStride> batch = {};
+        int y = 0;
+        while (err == ESP_OK && y < kHeight) {
+            const int rows = std::min(kBatchRows, kHeight - y);
+            uint8_t* dst = batch.data();
+            for (int r = 0; r < rows; ++r) {
+                const uint8_t* src =
+                    framebuffer + static_cast<size_t>(y + r) * kBwStride;
+                for (int source_byte = 0; source_byte < kBwStride; ++source_byte) {
+                    const uint8_t input = src[source_byte];
+                    *dst++ = kNibbleTo2bpp[input >> 4];
+                    *dst++ = kNibbleTo2bpp[input & 0x0F];
                 }
-                line[static_cast<size_t>(source_byte) * 2] = first;
-                line[static_cast<size_t>(source_byte) * 2 + 1] = second;
             }
-            err = SendBytes(line.data(), line.size());
+            err = SendBytes(batch.data(), static_cast<size_t>(rows) * kNativeStride);
+            y += rows;
         }
         if (err == ESP_OK) err = TriggerOtpRefresh();
         return err;
     }
 
     esp_err_t DisplayOtpWhiteBase() {
-        std::array<uint8_t, kNativeStride> white_line = {};
-        white_line.fill(0x55);
+        constexpr int kBatchRows = static_cast<int>(kMaxTransferSize / kNativeStride);
+        std::array<uint8_t, kBatchRows * kNativeStride> white_batch = {};
+        white_batch.fill(0x55);
         esp_err_t err = SetTemperatureForOtp();
         if (err == ESP_OK) err = SendCommand(0x10);
-        for (int y = 0; err == ESP_OK && y < kHeight; ++y) {
-            err = SendBytes(white_line.data(), white_line.size());
+        int y = 0;
+        while (err == ESP_OK && y < kHeight) {
+            const int rows = std::min(kBatchRows, kHeight - y);
+            err = SendBytes(white_batch.data(),
+                            static_cast<size_t>(rows) * kNativeStride);
+            y += rows;
         }
         if (err == ESP_OK) err = TriggerOtpRefresh();
         return err;
@@ -514,6 +546,7 @@ struct zectrix_epd_t {
         internal_power_on = false;
         esp_err_t err = HardwareReset();
         if (err == ESP_OK) err = SelectOtp();
+        needs_reinit_before_refresh = (err != ESP_OK);
         return err;
     }
 };
@@ -574,17 +607,20 @@ extern "C" esp_err_t zectrix_epd_new(const zectrix_epd_config_t* config,
     output.pin_bit_mask = (1ULL << config->pin_cs) | (1ULL << config->pin_dc) |
                           (1ULL << config->pin_reset) | (1ULL << config->pin_power);
     output.mode = GPIO_MODE_OUTPUT;
-    output.pull_up_en = GPIO_PULLUP_ENABLE;
+    output.pull_up_en = GPIO_PULLUP_DISABLE;
+    output.pull_down_en = GPIO_PULLDOWN_DISABLE;
     esp_err_t err = gpio_config(&output);
     gpio_config_t input = {};
     input.pin_bit_mask = 1ULL << config->pin_busy;
     input.mode = GPIO_MODE_INPUT;
-    input.pull_up_en = GPIO_PULLUP_ENABLE;
+    input.pull_up_en = GPIO_PULLUP_DISABLE;
+    input.pull_down_en = GPIO_PULLDOWN_DISABLE;
     if (err == ESP_OK) err = gpio_config(&input);
     if (err == ESP_OK) {
-        epd->SetCs(1);
-        epd->SetDc(1);
-        epd->SetReset(1);
+        // Keep control lines LOW while EPD VDD rail is off to avoid parasitic leakage.
+        epd->SetCs(0);
+        epd->SetDc(0);
+        epd->SetReset(0);
         gpio_hold_dis(config->pin_power);
         err = gpio_set_level(config->pin_power, 0);
         gpio_hold_en(config->pin_power);
@@ -696,7 +732,8 @@ extern "C" esp_err_t zectrix_epd_refresh_partial_1bpp(
     const int y0 = rect->y;
     const int y1 = rect->y + rect->height - 1;
     const int output_stride = ((x1 - x0 + 1) / 8) * 2;
-    std::array<uint8_t, kNativeStride> line = {};
+    const int batch_rows = std::max(1, static_cast<int>(kMaxTransferSize) / output_stride);
+    std::array<uint8_t, kMaxTransferSize> batch = {};
 
     err = handle->SendCommand(0x50);
     if (err == ESP_OK) err = handle->SendData(0x77);
@@ -709,20 +746,27 @@ extern "C" esp_err_t zectrix_epd_refresh_partial_1bpp(
     if (err == ESP_OK) err = handle->SendCommand(0x10);
     if (err == ESP_OK) err = handle->WaitBusy("partial RAM write");
 
-    for (int y = y0; err == ESP_OK && y <= y1; ++y) {
-        std::fill_n(line.begin(), output_stride, 0);
-        for (int x = x0; x <= x1; ++x) {
-            const uint8_t old_pixel = ReadPackedBit(handle->shadow, kBwStride, x, y);
-            uint8_t new_pixel = old_pixel;
-            if (x >= rect->x && x < rect->x + rect->width) {
-                new_pixel = ReadPackedBit(pixels, source_stride, x - rect->x, y - rect->y);
+    int y = y0;
+    while (err == ESP_OK && y <= y1) {
+        const int rows = std::min(batch_rows, y1 - y + 1);
+        for (int r = 0; r < rows; ++r) {
+            uint8_t* line = batch.data() + static_cast<size_t>(r) * output_stride;
+            std::memset(line, 0, static_cast<size_t>(output_stride));
+            const int cur_y = y + r;
+            for (int x = x0; x <= x1; ++x) {
+                const uint8_t old_pixel = ReadPackedBit(handle->shadow, kBwStride, x, cur_y);
+                uint8_t new_pixel = old_pixel;
+                if (x >= rect->x && x < rect->x + rect->width) {
+                    new_pixel = ReadPackedBit(pixels, source_stride, x - rect->x, cur_y - rect->y);
+                }
+                const uint8_t transition = static_cast<uint8_t>((old_pixel << 1) | new_pixel);
+                const int relative_x = x - x0;
+                line[static_cast<size_t>(relative_x / 4)] |=
+                    static_cast<uint8_t>(transition << (6 - (relative_x & 3) * 2));
             }
-            const uint8_t transition = static_cast<uint8_t>((old_pixel << 1) | new_pixel);
-            const int relative_x = x - x0;
-            line[static_cast<size_t>(relative_x / 4)] |=
-                static_cast<uint8_t>(transition << (6 - (relative_x & 3) * 2));
         }
-        err = handle->SendBytes(line.data(), static_cast<size_t>(output_stride));
+        err = handle->SendBytes(batch.data(), static_cast<size_t>(rows) * output_stride);
+        y += rows;
     }
     if (err == ESP_OK) err = handle->TriggerOtpRefresh();
     if (err == ESP_OK) {
