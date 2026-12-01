@@ -961,6 +961,122 @@ bool Note4CliRpc::DispatchMethod(const std::string& method,
         return true;
     }
 
+    // ---- 7b. desktop.push_data ----
+    if (method == "desktop.push_data") {
+        if (host_.plugin_manager == nullptr) {
+            *out_err_code = "NOT_READY";
+            *out_err_msg = "plugin manager unavailable";
+            return false;
+        }
+        std::shared_ptr<Note4DesktopPlugin> target;
+        const std::string plugin_id = JsonString(params, "plugin_id", "");
+        const size_t slot = static_cast<size_t>(JsonU64(params, "slot", 0));
+        if (!plugin_id.empty()) {
+            target = host_.plugin_manager->FindById(plugin_id);
+        }
+        if (!target && slot > 0 && slot <= host_.plugin_manager->Count()) {
+            target = host_.plugin_manager->At(slot - 1);
+        }
+        if (!target) {
+            *out_err_code = "PLUGIN_NOT_FOUND";
+            *out_err_msg = !plugin_id.empty()
+                               ? ("未找到桌面插件: " + plugin_id)
+                               : "指定桌面槽位不存在";
+            return false;
+        }
+
+        std::map<std::string, std::string> vars;
+        const cJSON* vars_obj =
+            params != nullptr ? cJSON_GetObjectItem(params, "vars") : nullptr;
+        if (cJSON_IsObject(vars_obj)) {
+            for (const cJSON* kv = vars_obj->child; kv != nullptr;
+                 kv = kv->next) {
+                if (kv->string == nullptr) continue;
+                if (cJSON_IsString(kv) && kv->valuestring != nullptr) {
+                    vars[kv->string] = kv->valuestring;
+                } else if (cJSON_IsBool(kv)) {
+                    vars[kv->string] = cJSON_IsTrue(kv) ? "1" : "0";
+                } else if (cJSON_IsNumber(kv)) {
+                    char num_buf[32] = {};
+                    std::snprintf(num_buf, sizeof(num_buf), "%g",
+                                  kv->valuedouble);
+                    vars[kv->string] = num_buf;
+                }
+            }
+        }
+
+        std::vector<Note4PluginPushedItem> items;
+        const cJSON* items_arr =
+            params != nullptr ? cJSON_GetObjectItem(params, "items") : nullptr;
+        const bool has_items = cJSON_IsArray(items_arr);
+        if (has_items) {
+            const int n = std::min(cJSON_GetArraySize(items_arr), 32);
+            items.reserve(static_cast<size_t>(n));
+            for (int i = 0; i < n; ++i) {
+                const cJSON* it = cJSON_GetArrayItem(items_arr, i);
+                if (!cJSON_IsObject(it)) continue;
+                Note4PluginPushedItem pi;
+                for (const cJSON* kv = it->child; kv != nullptr;
+                     kv = kv->next) {
+                    if (kv->string == nullptr) continue;
+                    if (std::strcmp(kv->string, "elapsed_sec") == 0 &&
+                        cJSON_IsNumber(kv)) {
+                        pi.elapsed_sec = kv->valuedouble > 0
+                                             ? static_cast<uint32_t>(kv->valuedouble)
+                                             : 0;
+                        pi.has_elapsed = true;
+                        continue;
+                    }
+                    if (std::strcmp(kv->string, "ticking") == 0 &&
+                        cJSON_IsBool(kv)) {
+                        pi.ticking = cJSON_IsTrue(kv);
+                        pi.fields["ticking"] = pi.ticking ? "1" : "0";
+                        continue;
+                    }
+                    if (cJSON_IsString(kv) && kv->valuestring != nullptr) {
+                        pi.fields[kv->string] = kv->valuestring;
+                    } else if (cJSON_IsBool(kv)) {
+                        pi.fields[kv->string] = cJSON_IsTrue(kv) ? "1" : "0";
+                    } else if (cJSON_IsNumber(kv)) {
+                        char num_buf[32] = {};
+                        std::snprintf(num_buf, sizeof(num_buf), "%g",
+                                      kv->valuedouble);
+                        pi.fields[kv->string] = num_buf;
+                    }
+                }
+                items.push_back(std::move(pi));
+            }
+        }
+
+        const bool replace_vars = JsonBool(params, "replace_vars", false);
+        const size_t page_size =
+            static_cast<size_t>(JsonU64(params, "page_size", 4));
+        const uint32_t ttl_sec =
+            static_cast<uint32_t>(JsonU64(params, "ttl_sec", 90));
+        const bool reset_page = JsonBool(params, "reset_page", false);
+
+        target->ApplyPushedData(vars, replace_vars, items, has_items,
+                                page_size, ttl_sec, reset_page);
+        if (host_.text_stream != nullptr) {
+            host_.text_stream->SetCliConnected(true);
+        }
+        if (host_.on_plugin_data_updated) {
+            host_.on_plugin_data_updated(target->SlotIndex());
+        }
+
+        cJSON* res = cJSON_CreateObject();
+        cJSON_AddBoolToObject(res, "ok", true);
+        cJSON_AddNumberToObject(res, "slot",
+                                static_cast<double>(target->SlotIndex() + 1));
+        cJSON_AddStringToObject(res, "plugin_id", target->id());
+        cJSON_AddNumberToObject(res, "item_count",
+                                static_cast<double>(items.size()));
+        cJSON_AddNumberToObject(res, "clear_done_gen",
+                                static_cast<double>(target->ClearDoneGeneration()));
+        *out_result = res;
+        return true;
+    }
+
     // ---- 8. firmware.backup.begin ----
     if (method == "firmware.backup.begin") {
         const std::string scope = JsonString(params, "scope", "running");

@@ -18,9 +18,11 @@ namespace {
 constexpr char kTag[] = "zectrix_board";
 constexpr TickType_t kButtonPoll = pdMS_TO_TICKS(20);
 constexpr TickType_t kButtonDebounce = pdMS_TO_TICKS(40);
-constexpr TickType_t kUpLongPress = pdMS_TO_TICKS(1000);
+constexpr TickType_t kUpLongPress = pdMS_TO_TICKS(1500);
+constexpr TickType_t kDownLongPress = pdMS_TO_TICKS(1500);
 constexpr TickType_t kOkLongPress = pdMS_TO_TICKS(1500);
-constexpr TickType_t kDownLongPress = pdMS_TO_TICKS(3000);
+constexpr TickType_t kPowerComboLongPress = pdMS_TO_TICKS(3000);
+constexpr TickType_t kOkDoubleClickWindow = pdMS_TO_TICKS(350);
 constexpr adc_channel_t kBatteryAdcChannel = ADC_CHANNEL_3;
 
 struct ButtonDefinition {
@@ -267,6 +269,10 @@ void ZectrixBoard::ButtonTask() {
         states[i].armed = level != 0;
     }
 
+    bool combo_active = false;
+    bool combo_long_sent = false;
+    TickType_t combo_pressed_at = 0;
+
     while (true) {
         const TickType_t now = xTaskGetTickCount();
         bool any_active = false;
@@ -286,6 +292,7 @@ void ZectrixBoard::ButtonTask() {
                     if (state.armed) {
                         state.pressed_at = now;
                         state.long_sent = false;
+                        state.combo_consumed = false;
                         if (ClickOnPress(definition.button)) {
                             const ZectrixButtonEvent event = {
                                 definition.button,
@@ -295,27 +302,94 @@ void ZectrixBoard::ButtonTask() {
                     }
                 } else if (!state.armed) {
                     state.armed = true;
-                } else if (!state.long_sent &&
-                           !ClickOnPress(definition.button)) {
-                    const ZectrixButtonEvent event = {
-                        definition.button, ZectrixButtonAction::kClick};
-                    xQueueSend(button_queue_, &event, 0);
+                } else {
+                    const bool suppress = state.long_sent || state.combo_consumed;
+                    state.combo_consumed = false;
+                    if (!suppress && !ClickOnPress(definition.button)) {
+                        if (definition.button == ZectrixButton::kOk) {
+                            if (state.pending_click &&
+                                (now - state.pending_click_at) <=
+                                    kOkDoubleClickWindow) {
+                                state.pending_click = false;
+                                const ZectrixButtonEvent event = {
+                                    ZectrixButton::kOk,
+                                    ZectrixButtonAction::kDoubleClick};
+                                xQueueSend(button_queue_, &event, 0);
+                            } else {
+                                state.pending_click = true;
+                                state.pending_click_at = now;
+                            }
+                        } else {
+                            const ZectrixButtonEvent event = {
+                                definition.button, ZectrixButtonAction::kClick};
+                            xQueueSend(button_queue_, &event, 0);
+                        }
+                    } else if (definition.button == ZectrixButton::kOk) {
+                        state.pending_click = false;
+                    }
                 }
             }
+        }
 
-            if (state.armed && state.stable_level == 0 && !state.long_sent) {
+        // Simultaneous UP (index 0) + DOWN (index 1) 3s long-press combo -> Shutdown.
+        // Latching combo_consumed prevents spurious single UP/DOWN clicks or long-presses.
+        const bool both_up_down = states[0].armed && states[1].armed &&
+                                  states[0].stable_level == 0 &&
+                                  states[1].stable_level == 0;
+        if (both_up_down) {
+            if (!combo_active) {
+                combo_active = true;
+                combo_long_sent = false;
+                combo_pressed_at = now;
+                states[0].combo_consumed = true;
+                states[1].combo_consumed = true;
+                states[0].long_sent = true;
+                states[1].long_sent = true;
+            } else if (!combo_long_sent &&
+                       now - combo_pressed_at >= kPowerComboLongPress) {
+                combo_long_sent = true;
+                const ZectrixButtonEvent event = {
+                    ZectrixButton::kUpDown, ZectrixButtonAction::kLongPress};
+                xQueueSend(button_queue_, &event, 0);
+            }
+        } else {
+            combo_active = false;
+            combo_long_sent = false;
+        }
+
+        for (size_t i = 0; i < kButtons.size(); ++i) {
+            ButtonState& state = states[i];
+            const ButtonDefinition& definition = kButtons[i];
+
+            // Avoid firing single UP or DOWN long-press while the paired button
+            // is already sampled low (e.g. during slight finger stagger into UP+DOWN combo).
+            const bool paired_low =
+                (i == 0 && states[1].sampled_level == 0) ||
+                (i == 1 && states[0].sampled_level == 0);
+            if (state.armed && state.stable_level == 0 && !state.long_sent &&
+                !state.combo_consumed && !paired_low) {
                 const TickType_t threshold = LongPressTicks(definition.button);
                 if (threshold != portMAX_DELAY &&
                     now - state.pressed_at >= threshold) {
                     state.long_sent = true;
+                    state.pending_click = false;
                     const ZectrixButtonEvent event = {
                         definition.button, ZectrixButtonAction::kLongPress};
                     xQueueSend(button_queue_, &event, 0);
                 }
             }
 
+            // Flush deferred single OK click once the double-click window expires.
+            if (state.pending_click && state.stable_level == 1 &&
+                (now - state.pending_click_at) > kOkDoubleClickWindow) {
+                state.pending_click = false;
+                const ZectrixButtonEvent event = {
+                    definition.button, ZectrixButtonAction::kClick};
+                xQueueSend(button_queue_, &event, 0);
+            }
+
             if (!state.armed || state.stable_level == 0 ||
-                state.sampled_level == 0) {
+                state.sampled_level == 0 || state.pending_click) {
                 any_active = true;
             }
         }

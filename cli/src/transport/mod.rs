@@ -52,6 +52,8 @@ pub trait DeviceTransport: Send + Sync {
 
     async fn remove_desktop(&self, slot_1based: usize) -> Result<()>;
 
+    async fn push_desktop_data(&self, payload: &serde_json::Value) -> Result<serde_json::Value>;
+
     async fn backup_firmware(
         &self,
         scope: BackupScope,

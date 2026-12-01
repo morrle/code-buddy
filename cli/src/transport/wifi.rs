@@ -288,6 +288,20 @@ impl DeviceTransport for WifiTransport {
         Ok(())
     }
 
+    async fn push_desktop_data(&self, payload: &serde_json::Value) -> Result<serde_json::Value> {
+        let resp = self
+            .client
+            .post(self.http_url("/api/v1/desktops/data"))
+            .json(payload)
+            .send()
+            .await
+            .map_err(Self::map_reqwest_err)?;
+        let resp = Self::check_response(resp).await?;
+        resp.json::<serde_json::Value>()
+            .await
+            .map_err(|e| CliError::Protocol(format!("解析 /api/v1/desktops/data 响应失败: {e}")))
+    }
+
     async fn backup_firmware(
         &self,
         scope: BackupScope,

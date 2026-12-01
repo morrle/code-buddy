@@ -103,3 +103,15 @@ pub fn kv(key: &str, value: impl std::fmt::Display) {
     let pad = 18usize.saturating_sub(w);
     println!("  {}{}{}", key.dimmed(), " ".repeat(pad), value);
 }
+
+pub fn success(msg: &str) {
+    println!("{} {msg}", "✓".green().bold());
+}
+
+pub fn info(msg: &str) {
+    println!("{} {msg}", "·".cyan().bold());
+}
+
+pub fn warn(msg: &str) {
+    println!("{} {msg}", "!".yellow().bold());
+}

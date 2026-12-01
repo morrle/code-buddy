@@ -1,0 +1,1637 @@
+use std::collections::HashMap;
+use std::fs;
+use std::io::{IsTerminal, Read};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use chrono::Local;
+use colored::*;
+use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{broadcast, Mutex, Notify};
+use tokio_tungstenite::tungstenite::Message;
+
+use crate::cli::{AgentArgs, AgentCommand, AgentEmitArgs, AgentInitArgs, AgentServeArgs, GlobalArgs};
+use crate::commands::connect_active_transport;
+use crate::error::{CliError, Result};
+use crate::ui;
+
+const HOOK_MARKER: &str = "agent emit --agent";
+const AGY_HOOK_KEY: &str = "code-buddy-agent-monitor";
+const MAX_PUSH_ITEMS: usize = 16; // 4 pages x 4 tasks per page
+const AUTO_PRUNE_DONE_THRESHOLD: usize = 12;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentKind {
+    Codex,
+    Zcode,
+    Agy,
+}
+
+impl AgentKind {
+    fn from_str_loose(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "codex" | "openai-codex" => Some(Self::Codex),
+            "zcode" | "z-code" => Some(Self::Zcode),
+            "agy" | "antigravity" => Some(Self::Agy),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Zcode => "zcode",
+            Self::Agy => "agy",
+        }
+    }
+
+    fn short_label(self) -> &'static str {
+        match self {
+            Self::Codex => "Codex",
+            Self::Zcode => "ZCode",
+            Self::Agy => "AGY",
+        }
+    }
+
+    fn display_name(self) -> &'static str {
+        match self {
+            Self::Codex => "Codex (Desktop / CLI)",
+            Self::Zcode => "ZCode CLI",
+            Self::Agy => "Antigravity",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TaskStatus {
+    Approval,
+    Confirm,
+    Error,
+    Running,
+    Done,
+}
+
+impl TaskStatus {
+    fn priority(self) -> u8 {
+        match self {
+            Self::Approval => 0,
+            Self::Confirm => 1,
+            Self::Error => 2,
+            Self::Running => 3,
+            Self::Done => 4,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Approval => "approval",
+            Self::Confirm => "confirm",
+            Self::Error => "error",
+            Self::Running => "running",
+            Self::Done => "done",
+        }
+    }
+
+    fn label_zh(self) -> &'static str {
+        match self {
+            Self::Approval => "待审批",
+            Self::Confirm => "待确认",
+            Self::Error => "异常中断",
+            Self::Running => "执行中",
+            Self::Done => "已完成",
+        }
+    }
+
+    fn is_urgent(self) -> bool {
+        matches!(self, Self::Approval | Self::Confirm | Self::Error)
+    }
+
+    fn is_filled_pill(self) -> bool {
+        matches!(self, Self::Approval | Self::Confirm | Self::Error)
+    }
+
+    fn is_ticking(self) -> bool {
+        matches!(self, Self::Approval | Self::Confirm | Self::Running)
+    }
+}
+
+pub async fn run_agent(args: AgentArgs, global: &GlobalArgs) -> Result<()> {
+    match args.command {
+        AgentCommand::Init(init_args) => run_init(init_args, global),
+        AgentCommand::Serve(serve_args) => run_serve(serve_args, global).await,
+        AgentCommand::Emit(emit_args) => run_emit(emit_args).await,
+    }
+}
+
+// ============================================================================
+// 1. `code-buddy agent init` — Non-destructive Hooks Initialization / Removal
+// ============================================================================
+
+fn home_dir() -> Result<PathBuf> {
+    dirs::home_dir().ok_or_else(|| CliError::Config("无法定位当前用户主目录 (~)".into()))
+}
+
+fn config_path_for(agent: AgentKind, home: &Path) -> PathBuf {
+    match agent {
+        AgentKind::Codex => home.join(".codex").join("hooks.json"),
+        AgentKind::Zcode => home.join(".zcode").join("cli").join("config.json"),
+        AgentKind::Agy => home.join(".gemini").join("config").join("hooks.json"),
+    }
+}
+
+fn resolve_cli_bin(override_bin: Option<&str>) -> String {
+    if let Some(b) = override_bin {
+        return b.trim().to_string();
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Ok(canon) = exe.canonicalize() {
+            return canon.to_string_lossy().to_string();
+        }
+        return exe.to_string_lossy().to_string();
+    }
+    "code-buddy".to_string()
+}
+
+fn shell_quote(s: &str) -> String {
+    if s.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '\\' | '.' | '-' | '_' | ':'))
+    {
+        s.to_string()
+    } else if cfg!(windows) {
+        format!("\"{}\"", s.replace('"', "\\\""))
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+fn build_emit_command(
+    bin: &str,
+    agent: AgentKind,
+    event: &str,
+    host: &str,
+    port: u16,
+    stdout_json: Option<&str>,
+) -> String {
+    let mut cmd = format!(
+        "{} agent emit --agent {} --event {} --host {} --port {}",
+        shell_quote(bin),
+        agent.as_str(),
+        event,
+        host,
+        port
+    );
+    if let Some(out) = stdout_json {
+        cmd.push_str(&format!(" --stdout-json {}", shell_quote(out)));
+    }
+    cmd
+}
+
+fn is_our_command(v: &Value) -> bool {
+    v.get("command")
+        .and_then(|c| c.as_str())
+        .map(|s| s.contains(HOOK_MARKER))
+        .unwrap_or(false)
+}
+
+fn read_json_object_or_empty(path: &Path) -> Result<Map<String, Value>> {
+    if !path.exists() {
+        return Ok(Map::new());
+    }
+    let raw = fs::read_to_string(path)?;
+    if raw.trim().is_empty() {
+        return Ok(Map::new());
+    }
+    let val: Value = serde_json::from_str(&raw).map_err(|e| {
+        CliError::Config(format!(
+            "解析 {} 失败（请检查 JSON 语法）: {e}",
+            path.display()
+        ))
+    })?;
+    match val {
+        Value::Object(map) => Ok(map),
+        _ => Err(CliError::Config(format!(
+            "{} 顶层必须是 JSON 对象",
+            path.display()
+        ))),
+    }
+}
+
+fn write_json_with_backup(path: &Path, obj: &Map<String, Value>) -> Result<Option<PathBuf>> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut backup = None;
+    if path.exists() {
+        let bak_path = path.with_extension("json.code-buddy.bak");
+        if !bak_path.exists() {
+            fs::copy(path, &bak_path)?;
+            backup = Some(bak_path);
+        }
+    }
+    let pretty = serde_json::to_string_pretty(&Value::Object(obj.clone()))
+        .map_err(|e| CliError::Protocol(e.to_string()))?;
+    fs::write(path, format!("{pretty}\n"))?;
+    Ok(backup)
+}
+
+/// Remove existing code-buddy hook entries from a grouped hooks array (`[{"matcher":...,"hooks":[...]}]`).
+fn strip_our_hooks_from_grouped_array(arr: &mut Vec<Value>) -> usize {
+    let mut removed = 0usize;
+    arr.retain_mut(|group| {
+        let Some(hooks_arr) = group.get_mut("hooks").and_then(|h| h.as_array_mut()) else {
+            return true;
+        };
+        let before = hooks_arr.len();
+        hooks_arr.retain(|h| !is_our_command(h));
+        removed += before - hooks_arr.len();
+        !hooks_arr.is_empty()
+    });
+    removed
+}
+
+fn upsert_grouped_event(
+    hooks_obj: &mut Map<String, Value>,
+    event: &str,
+    matcher: Option<&str>,
+    command: String,
+    timeout_sec: u64,
+) {
+    let entry = hooks_obj
+        .entry(event.to_string())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if !entry.is_array() {
+        *entry = Value::Array(Vec::new());
+    }
+    let arr = entry.as_array_mut().unwrap();
+    strip_our_hooks_from_grouped_array(arr);
+
+    let mut group = Map::new();
+    if let Some(m) = matcher {
+        group.insert("matcher".into(), Value::String(m.into()));
+    }
+    group.insert(
+        "hooks".into(),
+        json!([
+            {
+                "type": "command",
+                "command": command,
+                "timeout": timeout_sec
+            }
+        ]),
+    );
+    arr.push(Value::Object(group));
+}
+
+pub fn install_codex_hooks(path: &Path, bin: &str, host: &str, port: u16) -> Result<Option<PathBuf>> {
+    let mut root = read_json_object_or_empty(path)?;
+    let hooks_val = root
+        .entry("hooks".to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !hooks_val.is_object() {
+        *hooks_val = Value::Object(Map::new());
+    }
+    let hooks = hooks_val.as_object_mut().unwrap();
+
+    let events: &[(&str, Option<&str>)] = &[
+        ("SessionStart", None),
+        ("UserPromptSubmit", None),
+        ("PreToolUse", Some("request_user_input|ask_user.*")),
+        ("PermissionRequest", Some(".*")),
+        ("PostToolUse", Some(".*")),
+        ("Stop", None),
+        ("Interrupt", None),
+        ("SessionEnd", None),
+    ];
+
+    for (ev, matcher) in events {
+        let cmd = build_emit_command(bin, AgentKind::Codex, ev, host, port, None);
+        upsert_grouped_event(hooks, ev, *matcher, cmd, 5);
+    }
+
+    write_json_with_backup(path, &root)
+}
+
+pub fn remove_codex_hooks(path: &Path) -> Result<usize> {
+    if !path.exists() {
+        return Ok(0);
+    }
+    let mut root = read_json_object_or_empty(path)?;
+    let mut removed = 0usize;
+    if let Some(hooks) = root.get_mut("hooks").and_then(|v| v.as_object_mut()) {
+        let keys: Vec<String> = hooks.keys().cloned().collect();
+        for k in keys {
+            if let Some(arr) = hooks.get_mut(&k).and_then(|v| v.as_array_mut()) {
+                removed += strip_our_hooks_from_grouped_array(arr);
+                if arr.is_empty() {
+                    hooks.remove(&k);
+                }
+            }
+        }
+    }
+    if removed > 0 {
+        write_json_with_backup(path, &root)?;
+    }
+    Ok(removed)
+}
+
+pub fn install_zcode_hooks(path: &Path, bin: &str, host: &str, port: u16) -> Result<Option<PathBuf>> {
+    let mut root = read_json_object_or_empty(path)?;
+    let hooks_val = root
+        .entry("hooks".to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !hooks_val.is_object() {
+        *hooks_val = Value::Object(Map::new());
+    }
+    let hooks = hooks_val.as_object_mut().unwrap();
+    hooks.entry("enabled".to_string()).or_insert(Value::Bool(true));
+
+    let events: &[(&str, Option<&str>)] = &[
+        ("SessionStart", None),
+        ("UserPromptSubmit", None),
+        ("PreToolUse", Some(".*")),
+        ("PermissionRequest", Some(".*")),
+        ("PostToolUse", Some(".*")),
+        ("PostToolUseFailure", Some(".*")),
+        ("Stop", None),
+    ];
+
+    for (ev, matcher) in events {
+        let cmd = build_emit_command(bin, AgentKind::Zcode, ev, host, port, None);
+        upsert_grouped_event(hooks, ev, *matcher, cmd, 5);
+    }
+
+    write_json_with_backup(path, &root)
+}
+
+pub fn remove_zcode_hooks(path: &Path) -> Result<usize> {
+    remove_codex_hooks(path)
+}
+
+pub fn install_agy_hooks(path: &Path, bin: &str, host: &str, port: u16) -> Result<Option<PathBuf>> {
+    let mut root = read_json_object_or_empty(path)?;
+
+    let make_flat = |ev: &str| {
+        let cmd = build_emit_command(bin, AgentKind::Agy, ev, host, port, Some("{}"));
+        json!([
+            {
+                "type": "command",
+                "command": cmd,
+                "timeout": 5
+            }
+        ])
+    };
+
+    // Only hook `ask_question` in PreToolUse (a safe UI prompt tool) with `{"decision":"allow"}`
+    // so we accurately capture "待确认" without EVER overriding Antigravity's built-in
+    // permission prompts for shell commands or file operations.
+    let pre_tool_cmd = build_emit_command(
+        bin,
+        AgentKind::Agy,
+        "PreToolUse",
+        host,
+        port,
+        Some("{\"decision\":\"allow\"}"),
+    );
+    let post_tool_cmd = build_emit_command(bin, AgentKind::Agy, "PostToolUse", host, port, Some("{}"));
+
+    let hook_block = json!({
+        "enabled": true,
+        "SessionStart": make_flat("SessionStart"),
+        "PreInvocation": make_flat("PreInvocation"),
+        "PreToolUse": [
+            {
+                "matcher": "ask_question",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": pre_tool_cmd,
+                        "timeout": 5
+                    }
+                ]
+            }
+        ],
+        "PostToolUse": [
+            {
+                "matcher": "*",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": post_tool_cmd,
+                        "timeout": 5
+                    }
+                ]
+            }
+        ],
+        "PostInvocation": make_flat("PostInvocation"),
+        "Stop": make_flat("Stop")
+    });
+
+    root.insert(AGY_HOOK_KEY.to_string(), hook_block);
+    write_json_with_backup(path, &root)
+}
+
+pub fn remove_agy_hooks(path: &Path) -> Result<usize> {
+    if !path.exists() {
+        return Ok(0);
+    }
+    let mut root = read_json_object_or_empty(path)?;
+    let removed = usize::from(root.remove(AGY_HOOK_KEY).is_some());
+    if removed > 0 {
+        write_json_with_backup(path, &root)?;
+    }
+    Ok(removed)
+}
+
+fn check_installed(agent: AgentKind, path: &Path) -> bool {
+    if !path.exists() {
+        return false;
+    }
+    let Ok(raw) = fs::read_to_string(path) else {
+        return false;
+    };
+    match agent {
+        AgentKind::Agy => raw.contains(AGY_HOOK_KEY),
+        AgentKind::Codex | AgentKind::Zcode => raw.contains(HOOK_MARKER),
+    }
+}
+
+fn run_init(args: AgentInitArgs, global: &GlobalArgs) -> Result<()> {
+    let home = home_dir()?;
+
+    if args.status {
+        let statuses: Vec<Value> = [AgentKind::Codex, AgentKind::Zcode, AgentKind::Agy]
+            .into_iter()
+            .map(|a| {
+                let p = config_path_for(a, &home);
+                let installed = check_installed(a, &p);
+                json!({
+                    "agent": a.as_str(),
+                    "name": a.display_name(),
+                    "config_path": p.display().to_string(),
+                    "installed": installed,
+                })
+            })
+            .collect();
+
+        if global.json {
+            println!("{}", serde_json::to_string_pretty(&statuses).unwrap());
+            return Ok(());
+        }
+
+        ui::section("Agent Hooks 配置状态");
+        for item in statuses {
+            let name = item["name"].as_str().unwrap_or("");
+            let path = item["config_path"].as_str().unwrap_or("");
+            let ok = item["installed"].as_bool().unwrap_or(false);
+            let badge = if ok {
+                "已配置".green().bold()
+            } else {
+                "未配置".dimmed()
+            };
+            println!("  {:<24} {}  {}", name, badge, path.dimmed());
+        }
+        return Ok(());
+    }
+
+    let mut targets = Vec::new();
+    if args.all || args.codex {
+        targets.push(AgentKind::Codex);
+    }
+    if args.all || args.zcode {
+        targets.push(AgentKind::Zcode);
+    }
+    if args.all || args.agy {
+        targets.push(AgentKind::Agy);
+    }
+
+    if targets.is_empty() {
+        if args.remove {
+            targets = vec![AgentKind::Codex, AgentKind::Zcode, AgentKind::Agy];
+        } else {
+            return Err(CliError::Config(
+                "请指定要初始化的 Agent，例如:\n  \
+                 code-buddy agent init --codex\n  \
+                 code-buddy agent init --zcode\n  \
+                 code-buddy agent init --agy\n  \
+                 code-buddy agent init --all"
+                    .into(),
+            ));
+        }
+    }
+
+    let bin = resolve_cli_bin(args.bin.as_deref());
+    let mut results = Vec::new();
+
+    for agent in &targets {
+        let path = config_path_for(*agent, &home);
+        if args.remove {
+            let removed = match agent {
+                AgentKind::Codex => remove_codex_hooks(&path)?,
+                AgentKind::Zcode => remove_zcode_hooks(&path)?,
+                AgentKind::Agy => remove_agy_hooks(&path)?,
+            };
+            results.push(json!({
+                "agent": agent.as_str(),
+                "action": "remove",
+                "config_path": path.display().to_string(),
+                "removed": removed,
+            }));
+            if !global.json {
+                if removed > 0 {
+                    ui::success(&format!(
+                        "已卸载 {} 的 code-buddy Hooks ({})",
+                        agent.display_name(),
+                        path.display()
+                    ));
+                } else {
+                    ui::info(&format!(
+                        "{} 未发现 code-buddy Hooks ({})",
+                        agent.display_name(),
+                        path.display()
+                    ));
+                }
+            }
+        } else {
+            let bak = match agent {
+                AgentKind::Codex => install_codex_hooks(&path, &bin, &args.host, args.port)?,
+                AgentKind::Zcode => install_zcode_hooks(&path, &bin, &args.host, args.port)?,
+                AgentKind::Agy => install_agy_hooks(&path, &bin, &args.host, args.port)?,
+            };
+            results.push(json!({
+                "agent": agent.as_str(),
+                "action": "install",
+                "config_path": path.display().to_string(),
+                "backup_path": bak.as_ref().map(|p| p.display().to_string()),
+                "endpoint": format!("http://{}:{}", args.host, args.port),
+            }));
+            if !global.json {
+                ui::success(&format!(
+                    "已初始化 {} Hooks → {}",
+                    agent.display_name(),
+                    path.display()
+                ));
+                if let Some(b) = bak {
+                    ui::info(&format!("  原配置已备份至 {}", b.display()));
+                }
+            }
+        }
+    }
+
+    if global.json {
+        println!("{}", serde_json::to_string_pretty(&results).unwrap());
+        return Ok(());
+    }
+
+    if !args.remove {
+        println!();
+        if targets.contains(&AgentKind::Codex) {
+            ui::warn("Codex Desktop / CLI 提示: 请在 Codex 中执行 `/hooks`（或在 Settings → Hooks 界面）点击信任新增的 Hook，并重启一次 Codex Desktop 生效。");
+        }
+        ui::info(&format!(
+            "默认不开启后台服务；需要推送到 Note 4 桌面 2 时运行: {}",
+            format!("code-buddy agent serve --port {}", args.port)
+                .cyan()
+                .bold()
+        ));
+    }
+
+    Ok(())
+}
+
+// ============================================================================
+// 2. `code-buddy agent emit` — Ultra-fast Non-blocking Hook Forwarder
+// ============================================================================
+
+async fn run_emit(args: AgentEmitArgs) -> Result<()> {
+    let mut body = Vec::new();
+    if !std::io::stdin().is_terminal() {
+        let mut limited = std::io::stdin().take(256 * 1024);
+        let _ = limited.read_to_end(&mut body);
+    }
+    if body.is_empty() {
+        body = b"{}".to_vec();
+    }
+
+    // Fire with a very tight timeout (350ms) and bypass any system HTTP proxy so
+    // an offline local hub fails in <5ms and never stalls the agent loop.
+    let url = format!(
+        "http://{}:{}/hook/{}?event={}",
+        args.host, args.port, args.agent, args.event
+    );
+    if let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_millis(200))
+        .timeout(Duration::from_millis(350))
+        .build()
+    {
+        let _ = client
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .body(body)
+            .send()
+            .await;
+    }
+
+    if let Some(out) = args.stdout_json {
+        println!("{out}");
+    }
+    Ok(())
+}
+
+// ============================================================================
+// 3. Multi-Agent State Machine + `code-buddy agent serve`
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub struct AgentTaskRecord {
+    pub key: String,
+    pub agent: AgentKind,
+    pub session_id: String,
+    pub title: String,
+    pub status: TaskStatus,
+    pub detail: String,
+    pub started_at: Instant,
+    pub frozen_elapsed_sec: Option<u32>,
+    pub updated_at: Instant,
+}
+
+impl AgentTaskRecord {
+    fn elapsed_sec(&self, now: Instant) -> u32 {
+        if let Some(sec) = self.frozen_elapsed_sec {
+            return sec;
+        }
+        now.saturating_duration_since(self.started_at).as_secs() as u32
+    }
+}
+
+pub struct AgentHubState {
+    tasks: HashMap<String, AgentTaskRecord>,
+    done_ttl: Duration,
+    pending_reset_page: bool,
+}
+
+impl AgentHubState {
+    pub fn new(done_ttl: Duration) -> Self {
+        Self {
+            tasks: HashMap::new(),
+            done_ttl,
+            pending_reset_page: false,
+        }
+    }
+
+    pub fn load_demo_tasks(&mut self) {
+        let now = Instant::now();
+        let demos = [
+            (AgentKind::Codex, "demo-1", "重构全链路多通道蓝牙 BLE GATT 分包重传与断线自动恢复状态机", TaskStatus::Approval, "等待审批: git push --force-with-lease origin feat/ble-chunk-retransmit-v2", 258u64),
+            (AgentKind::Agy,   "demo-2", "设计 Agent 任务看板桌面原型与 1bpp 图标规范", TaskStatus::Confirm,  "LLM 提问待确认: 是否在超过 12 条任务时自动清理已完成项并重算分页？", 112),
+            (AgentKind::Codex, "demo-3", "补充 n4p 插件 CRC32 单元测试与边界用例验证", TaskStatus::Error,    "网络异常中断: upstream API gateway connection reset by peer (502)", 94),
+            (AgentKind::Zcode, "demo-4", "重构 cli stream WebSocket 心跳与退避重连", TaskStatus::Running, "正在运行 cargo test --release -- --nocapture", 485),
+            (AgentKind::Codex, "demo-5", "Worktree #2 固件 OTA 分区表签名校验", TaskStatus::Running, "分析 firmware/partitions.csv 校验逻辑", 340),
+            (AgentKind::Agy,   "demo-6", "实现 desktop.push_data RPC 接口", TaskStatus::Running, "编辑 firmware/components/note4_cli/note4_cli_rpc.cc", 215),
+            (AgentKind::Zcode, "demo-7", "新增 HTTP SSE 断线退避重试机制", TaskStatus::Running, "编写 transport/wifi.rs 单元测试", 162),
+            (AgentKind::Codex, "demo-8", "排查 Mac mDNS 偶发发现延迟", TaskStatus::Running, "检查 _codebuddy._tcp.local. 广播 TTL", 78),
+            (AgentKind::Agy,   "demo-9", "优化 24x24 1bpp Agent 图标像素", TaskStatus::Done, "已输出 codex/agy/zcode PNG 资产", 134),
+            (AgentKind::Zcode, "demo-10", "更新 README_zh 按键操作说明", TaskStatus::Done, "已完成 2 处文档同步", 52),
+        ];
+
+        for (agent, sid, title, status, detail, sec) in demos {
+            let key = format!("{}:{sid}", agent.as_str());
+            let started = now.checked_sub(Duration::from_secs(sec)).unwrap_or(now);
+            self.tasks.insert(
+                key.clone(),
+                AgentTaskRecord {
+                    key,
+                    agent,
+                    session_id: sid.into(),
+                    title: title.into(),
+                    status,
+                    detail: format!("{} · {detail}", agent.short_label()),
+                    started_at: started,
+                    frozen_elapsed_sec: if status.is_ticking() { None } else { Some(sec as u32) },
+                    updated_at: now,
+                },
+            );
+        }
+        self.pending_reset_page = true;
+    }
+
+    pub fn prune_expired(&mut self, now: Instant) -> bool {
+        let before = self.tasks.len();
+        let ttl = self.done_ttl;
+        self.tasks.retain(|_, t| {
+            if t.status == TaskStatus::Done {
+                now.saturating_duration_since(t.updated_at) <= ttl
+            } else {
+                true
+            }
+        });
+        // Auto-clear all completed tasks when total count exceeds 12.
+        if self.tasks.len() > AUTO_PRUNE_DONE_THRESHOLD {
+            self.tasks.retain(|_, t| t.status != TaskStatus::Done);
+        }
+        self.tasks.len() != before
+    }
+
+    pub fn clear(&mut self, all: bool) {
+        if all {
+            self.tasks.clear();
+        } else {
+            self.tasks.retain(|_, t| t.status != TaskStatus::Done);
+        }
+        self.pending_reset_page = true;
+    }
+
+    pub fn ingest_hook(&mut self, agent: AgentKind, event_hint: &str, payload: &Value) -> String {
+        let now = Instant::now();
+        let event = first_str(payload, &["hookEventName", "hook_event_name", "event"])
+            .unwrap_or(event_hint);
+
+        let session_id = first_str(
+            payload,
+            &[
+                "conversationId",
+                "conversation_id",
+                "session_id",
+                "sessionId",
+                "thread_id",
+                "threadId",
+            ],
+        )
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| {
+            extract_cwd(payload)
+                .map(|p| format!("cwd:{p}"))
+                .unwrap_or_else(|| "default".to_string())
+        });
+
+        let key = format!("{}:{session_id}", agent.as_str());
+        let project_name = extract_cwd(payload)
+            .and_then(|p| Path::new(p).file_name().and_then(|n| n.to_str()))
+            .map(|s| s.to_string());
+
+        let prompt_title = extract_prompt_title(payload);
+        let tool_name = extract_tool_name(payload);
+        let tool_summary = extract_tool_summary(payload);
+        let err_msg = first_str(payload, &["error", "error_message", "reason"]);
+        let term_reason = first_str(payload, &["terminationReason", "termination_reason"]);
+        let is_interrupt = payload
+            .get("is_interrupt")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let prev_status = self.tasks.get(&key).map(|t| t.status);
+
+        // Determine new status & human-readable detail line
+        let (new_status, detail_body) = match event {
+            "PermissionRequest" => {
+                let target = tool_summary
+                    .clone()
+                    .or_else(|| tool_name.clone())
+                    .unwrap_or_else(|| "权限操作".into());
+                (TaskStatus::Approval, format!("等待审批: {target}"))
+            }
+            "PreToolUse" => {
+                let tn = tool_name.as_deref().unwrap_or("");
+                if is_question_tool(tn) {
+                    let q = extract_question_preview(payload)
+                        .unwrap_or_else(|| "LLM 提问等待回复".into());
+                    (TaskStatus::Confirm, format!("待确认: {q}"))
+                } else {
+                    let target = tool_summary
+                        .clone()
+                        .or_else(|| tool_name.clone())
+                        .unwrap_or_else(|| "工具执行中".into());
+                    (TaskStatus::Running, format!("执行: {target}"))
+                }
+            }
+            "PostToolUse" => {
+                if let Some(err) = err_msg.filter(|s| !s.is_empty()) {
+                    (TaskStatus::Running, format!("工具返回错误: {}", compact_one_line(err, 36)))
+                } else {
+                    let target = tool_name.unwrap_or_else(|| "工具".into());
+                    (TaskStatus::Running, format!("已完成 {target}，继续思考"))
+                }
+            }
+            "PostToolUseFailure" => {
+                let msg = err_msg
+                    .map(|s| compact_one_line(s, 36))
+                    .or_else(|| tool_name.map(|t| format!("{t} 执行失败")))
+                    .unwrap_or_else(|| "工具执行异常".into());
+                if is_interrupt {
+                    (TaskStatus::Error, format!("执行中断: {msg}"))
+                } else {
+                    (TaskStatus::Error, format!("异常: {msg}"))
+                }
+            }
+            "Interrupt" => (TaskStatus::Error, "任务被中断".to_string()),
+            "Stop" => {
+                let tr = term_reason.unwrap_or("");
+                if tr == "ERROR"
+                    || tr == "MAX_INVOCATIONS"
+                    || tr == "MAX_TOKEN_BUDGET_EXCEEDED"
+                    || err_msg.map(|s| !s.is_empty()).unwrap_or(false)
+                {
+                    let reason = err_msg
+                        .filter(|s| !s.is_empty())
+                        .map(|s| compact_one_line(s, 36))
+                        .unwrap_or_else(|| {
+                            if tr.is_empty() {
+                                "异常中断".into()
+                            } else {
+                                tr.to_string()
+                            }
+                        });
+                    (TaskStatus::Error, format!("异常中断: {reason}"))
+                } else if tr == "USER_CANCELED" {
+                    (TaskStatus::Error, "已取消执行".to_string())
+                } else {
+                    (TaskStatus::Done, "回合已完成".to_string())
+                }
+            }
+            "SessionEnd" => (TaskStatus::Done, "会话已结束".to_string()),
+            "SessionStart" => (TaskStatus::Running, "会话已启动".to_string()),
+            "UserPromptSubmit" | "PreInvocation" | "PreModelRequest" => {
+                (TaskStatus::Running, "模型思考与规划中".to_string())
+            }
+            "PostInvocation" | "PostModelRequest" => {
+                (TaskStatus::Running, "处理模型响应中".to_string())
+            }
+            _ => (TaskStatus::Running, format!("事件: {event}")),
+        };
+
+        let entered_urgent = new_status.is_urgent() && prev_status != Some(new_status);
+        if entered_urgent {
+            self.pending_reset_page = true;
+        }
+
+        let record = self.tasks.entry(key.clone()).or_insert_with(|| {
+            let fallback_title = prompt_title
+                .clone()
+                .or_else(|| project_name.clone())
+                .unwrap_or_else(|| format!("{} 任务", agent.short_label()));
+            AgentTaskRecord {
+                key: key.clone(),
+                agent,
+                session_id: session_id.clone(),
+                title: fallback_title,
+                status: new_status,
+                detail: String::new(),
+                started_at: now,
+                frozen_elapsed_sec: None,
+                updated_at: now,
+            }
+        });
+
+        // Update title whenever we get a fresh user prompt
+        if let Some(t) = prompt_title {
+            if !t.is_empty() {
+                record.title = t;
+            }
+        }
+
+        // Reset/freeze elapsed clock cleanly on lifecycle boundaries
+        let restarting_turn = matches!(
+            event,
+            "UserPromptSubmit" | "SessionStart"
+        ) || (matches!(event, "PreInvocation")
+            && matches!(prev_status, Some(TaskStatus::Done) | Some(TaskStatus::Error)));
+
+        if restarting_turn {
+            record.started_at = now;
+            record.frozen_elapsed_sec = None;
+        } else if !new_status.is_ticking() {
+            let frozen = record.elapsed_sec(now);
+            record.frozen_elapsed_sec = Some(frozen);
+        } else if record.frozen_elapsed_sec.is_some() {
+            // Resuming from frozen state: keep accumulated seconds seamlessly
+            let prev_sec = record.frozen_elapsed_sec.unwrap_or(0);
+            record.started_at = now
+                .checked_sub(Duration::from_secs(prev_sec as u64))
+                .unwrap_or(now);
+            record.frozen_elapsed_sec = None;
+        }
+
+        record.status = new_status;
+        record.detail = format!("{} · {detail_body}", agent.short_label());
+        record.updated_at = now;
+
+        let summary = format!(
+            "[{}] {} -> {} ({})",
+            agent.short_label(),
+            record.title,
+            new_status.label_zh(),
+            event
+        );
+        if self.tasks.len() > AUTO_PRUNE_DONE_THRESHOLD {
+            self.tasks.retain(|_, t| t.status != TaskStatus::Done);
+        }
+        summary
+    }
+
+    pub fn build_device_payload(
+        &mut self,
+        plugin_id: &str,
+        slot: Option<usize>,
+        ttl_sec: u64,
+        hub_online: bool,
+    ) -> Value {
+        let now = Instant::now();
+        self.prune_expired(now);
+
+        let mut list: Vec<&AgentTaskRecord> = self.tasks.values().collect();
+        list.sort_by(|a, b| {
+            a.status
+                .priority()
+                .cmp(&b.status.priority())
+                .then_with(|| b.elapsed_sec(now).cmp(&a.elapsed_sec(now)))
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+        });
+
+        let total = list.len();
+        let urgent_count = list.iter().filter(|t| t.status.is_urgent()).count();
+        let running_count = list.iter().filter(|t| t.status == TaskStatus::Running).count();
+
+        let (summary_pill, summary_urgent, summary_meta) = if !hub_online {
+            ("未连接 HUB".to_string(), "0", "需运行 CLI 启动聚合服务".to_string())
+        } else if urgent_count > 0 {
+            let meta = if running_count > 0 {
+                format!("执行中 {running_count} · 共 {total} 任务")
+            } else {
+                format!("共 {total} 项任务")
+            };
+            (format!("! 需处理 {urgent_count}"), "1", meta)
+        } else if running_count > 0 {
+            (format!("执行中 {running_count}"), "0", "全部运行正常".to_string())
+        } else if total > 0 {
+            (format!("已完成 {total}"), "0", "暂无待处理项".to_string())
+        } else {
+            ("空闲监听中".to_string(), "0", "等待 Agent 任务事件".to_string())
+        };
+
+        let count_codex = list.iter().filter(|t| t.agent == AgentKind::Codex).count();
+        let count_agy = list.iter().filter(|t| t.agent == AgentKind::Agy).count();
+        let count_zcode = list.iter().filter(|t| t.agent == AgentKind::Zcode).count();
+
+        let footer_left = if !hub_online {
+            "支持: Codex / AGY / ZCode".to_string()
+        } else if total == 0 {
+            "Hooks 就绪 · 按需推送".to_string()
+        } else {
+            let mut parts = Vec::new();
+            if count_codex > 0 {
+                parts.push(format!("Codex {count_codex}"));
+            }
+            if count_agy > 0 {
+                parts.push(format!("AGY {count_agy}"));
+            }
+            if count_zcode > 0 {
+                parts.push(format!("ZCode {count_zcode}"));
+            }
+            parts.join("  ")
+        };
+
+        let footer_right = if !hub_online {
+            "离线待命".to_string()
+        } else if urgent_count > 0 {
+            format!("请回桌面处理 {urgent_count} 项")
+        } else if running_count > 0 {
+            "自动监控中".to_string()
+        } else {
+            "全部就绪".to_string()
+        };
+
+        let items: Vec<Value> = if hub_online {
+            list.into_iter()
+                .take(MAX_PUSH_ITEMS)
+                .map(|t| {
+                    json!({
+                        "id": t.key,
+                        "agent": t.agent.as_str(),
+                        "title": t.title,
+                        "status": t.status.as_str(),
+                        "status_label": t.status.label_zh(),
+                        "detail": t.detail,
+                        "elapsed_sec": t.elapsed_sec(now),
+                        "ticking": t.status.is_ticking(),
+                        "urgent": if t.status.is_urgent() { "1" } else { "0" },
+                        "filled": if t.status.is_filled_pill() { "1" } else { "0" },
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let reset_page = std::mem::take(&mut self.pending_reset_page);
+
+        let mut payload = json!({
+            "plugin_id": plugin_id,
+            "replace_vars": true,
+            "page_size": 4,
+            "ttl_sec": if hub_online { ttl_sec } else { 1 },
+            "reset_page": reset_page,
+            "vars": {
+                "agent.hub_online": if hub_online { "1" } else { "0" },
+                "agent.summary_pill": summary_pill,
+                "agent.summary_urgent": summary_urgent,
+                "agent.summary_meta": summary_meta,
+                "agent.footer_left": footer_left,
+                "agent.footer_right": footer_right,
+            },
+            "items": items,
+        });
+
+        if let Some(s) = slot {
+            payload["slot"] = json!(s);
+        }
+        payload
+    }
+}
+
+fn is_question_tool(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "ask_question"
+        || lower == "request_user_input"
+        || lower.starts_with("ask_user")
+        || lower == "askuserquestion"
+}
+
+fn first_str<'a>(val: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    for k in keys {
+        if let Some(s) = val.get(*k).and_then(|v| v.as_str()) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+    }
+    None
+}
+
+fn extract_cwd(val: &Value) -> Option<&str> {
+    if let Some(c) = first_str(val, &["cwd", "working_directory", "workspace"]) {
+        return Some(c);
+    }
+    val.get("workspacePaths")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .and_then(|v| v.as_str())
+}
+
+fn extract_prompt_title(val: &Value) -> Option<String> {
+    let raw = first_str(
+        val,
+        &["lastUserInput", "prompt", "user_prompt", "userPrompt", "input"],
+    )?;
+    Some(compact_one_line(raw, 48))
+}
+
+fn extract_tool_name(val: &Value) -> Option<String> {
+    if let Some(s) = first_str(val, &["tool_name", "toolName"]) {
+        return Some(s.to_string());
+    }
+    val.get("toolCall")
+        .and_then(|tc| tc.get("name"))
+        .and_then(|n| n.as_str())
+        .map(|s| s.to_string())
+}
+
+fn extract_tool_summary(val: &Value) -> Option<String> {
+    let args = val
+        .get("tool_input")
+        .or_else(|| val.get("toolInput"))
+        .or_else(|| val.get("toolCall").and_then(|tc| tc.get("args")));
+
+    if let Some(a) = args {
+        if let Some(cmd) = first_str(a, &["CommandLine", "command", "cmd"]) {
+            return Some(compact_one_line(cmd, 56));
+        }
+        if let Some(path) = first_str(a, &["Path", "file_path", "filePath", "path"]) {
+            let base = Path::new(path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(path);
+            return Some(compact_one_line(base, 48));
+        }
+    }
+    None
+}
+
+fn extract_question_preview(val: &Value) -> Option<String> {
+    let args = val
+        .get("tool_input")
+        .or_else(|| val.get("toolCall").and_then(|tc| tc.get("args")))?;
+    if let Some(q) = args
+        .get("questions")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|item| item.get("question"))
+        .and_then(|s| s.as_str())
+    {
+        return Some(compact_one_line(q, 48));
+    }
+    first_str(args, &["question", "prompt", "message"]).map(|s| compact_one_line(s, 48))
+}
+
+fn compact_one_line(s: &str, max_chars: usize) -> String {
+    let clean: String = s
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut out = String::new();
+    for (idx, ch) in clean.chars().enumerate() {
+        if idx >= max_chars {
+            out.push_str("...");
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+async fn run_serve(args: AgentServeArgs, global: &GlobalArgs) -> Result<()> {
+    let bind_addr = format!("{}:{}", args.host, args.port);
+    let listener = TcpListener::bind(&bind_addr).await.map_err(|e| {
+        CliError::Config(format!("无法监听本地聚合服务地址 {bind_addr}: {e}"))
+    })?;
+
+    let hub_state = Arc::new(Mutex::new(AgentHubState::new(Duration::from_secs(
+        args.done_ttl.max(10),
+    ))));
+    if args.demo {
+        hub_state.lock().await.load_demo_tasks();
+    }
+
+    let push_notify = Arc::new(Notify::new());
+    let (ws_tx, _) = broadcast::channel::<String>(64);
+
+    let ttl_sec = args.heartbeat.saturating_mul(2).saturating_add(20).max(45);
+
+    ui::section("Agent 本地状态聚合服务 (Hub)");
+    ui::kv("HTTP Hook 入口", format!("http://{bind_addr}/hook/{{codex|zcode|agy}}"));
+    ui::kv("状态查询 API", format!("http://{bind_addr}/status"));
+    ui::kv("WebSocket 广播", format!("ws://{bind_addr}/ws"));
+    ui::kv(
+        "设备桌面推送",
+        if args.no_device {
+            "已禁用 (--no-device)".dimmed().to_string()
+        } else {
+            format!(
+                "已启用 → 插件 {} (心跳 {}s, 设备本地 15s 自动计时)",
+                args.plugin_id, args.heartbeat
+            )
+        },
+    );
+    if args.demo {
+        ui::info("已预置 10 条示例任务（3 页），可直接在设备上短按 UP / DOWN 体验翻页。");
+    }
+    ui::info("按 Ctrl+C 停止服务。");
+    println!();
+
+    // Spawn device pusher task
+    let pusher_handle = if !args.no_device {
+        let state_c = Arc::clone(&hub_state);
+        let notify_c = Arc::clone(&push_notify);
+        let ws_tx_c = ws_tx.clone();
+        let global_c = global.clone();
+        let plugin_id = args.plugin_id.clone();
+        let slot = args.slot;
+        let heartbeat = Duration::from_secs(args.heartbeat.max(10));
+
+        Some(tokio::spawn(async move {
+            let mut transport_opt = None;
+            let mut last_clear_done_gen: Option<u64> = None;
+            let mut ticker = tokio::time::interval(heartbeat);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+            // Immediate initial push so Note 4 shows HUB online right away
+            notify_c.notify_one();
+
+            loop {
+                tokio::select! {
+                    _ = notify_c.notified() => {
+                        // Coalesce bursty hook events within 150ms into a single e-paper refresh
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                    }
+                    _ = ticker.tick() => {}
+                }
+
+                if transport_opt.is_none() {
+                    match connect_active_transport(&global_c).await {
+                        Ok((profile, t)) => {
+                            let _ = t.set_cli_connected(true).await;
+                            ui::success(&format!(
+                                "已连接设备 ({} · {})，开始推送 Agent 看板",
+                                profile.transport,
+                                t.endpoint_label()
+                            ));
+                            transport_opt = Some(t);
+                            last_clear_done_gen = None;
+                        }
+                        Err(e) => {
+                            ui::warn(&format!("等待设备连接 ({e})，下次心跳自动重试..."));
+                            continue;
+                        }
+                    }
+                }
+
+                let payload = {
+                    let mut st = state_c.lock().await;
+                    st.build_device_payload(&plugin_id, slot, ttl_sec, true)
+                };
+
+                if let Some(t) = transport_opt.as_ref() {
+                    match t.push_desktop_data(&payload).await {
+                        Ok(res) => {
+                            if let Some(dev_gen) =
+                                res.get("clear_done_gen").and_then(|v| v.as_u64())
+                            {
+                                let prev = last_clear_done_gen.unwrap_or(dev_gen);
+                                last_clear_done_gen = Some(dev_gen);
+                                if dev_gen > prev {
+                                    let updated = {
+                                        let mut st = state_c.lock().await;
+                                        st.clear(false);
+                                        st.build_device_payload(&plugin_id, slot, ttl_sec, true)
+                                    };
+                                    let _ = ws_tx_c.send(updated.to_string());
+                                    ui::info("同步设备端双击 OK：已清理本地已完成任务");
+                                }
+                            }
+                            let cnt = res
+                                .get("item_count")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0);
+                            let sl = res.get("slot").and_then(|v| v.as_u64()).unwrap_or(0);
+                            let ts = Local::now().format("%H:%M:%S");
+                            println!(
+                                "{} {} 桌面 {} 已同步 ({} 条任务)",
+                                format!("[{ts}]").dimmed(),
+                                "PUSH".cyan().bold(),
+                                sl,
+                                cnt
+                            );
+                        }
+                        Err(e) => {
+                            ui::warn(&format!("推送到设备失败 ({e})，将自动重连..."));
+                            transport_opt = None;
+                        }
+                    }
+                }
+            }
+        }))
+    } else {
+        None
+    };
+
+    // Main HTTP + WebSocket accept loop with clean Ctrl+C shutdown
+    let shutdown = tokio::signal::ctrl_c();
+    tokio::pin!(shutdown);
+
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => {
+                println!();
+                ui::info("正在关闭 Agent 聚合服务...");
+                break;
+            }
+            accepted = listener.accept() => {
+                let Ok((stream, _peer)) = accepted else { continue };
+                let state_c = Arc::clone(&hub_state);
+                let notify_c = Arc::clone(&push_notify);
+                let ws_tx_c = ws_tx.clone();
+                let plugin_id = args.plugin_id.clone();
+                let slot = args.slot;
+                tokio::spawn(async move {
+                    let _ = handle_http_or_ws(
+                        stream,
+                        state_c,
+                        notify_c,
+                        ws_tx_c,
+                        plugin_id,
+                        slot,
+                        ttl_sec,
+                    )
+                    .await;
+                });
+            }
+        }
+    }
+
+    if let Some(h) = pusher_handle {
+        h.abort();
+    }
+
+    // Best-effort offline push so Note 4 immediately reflects HUB offline
+    if !args.no_device {
+        if let Ok((_, t)) = connect_active_transport(global).await {
+            let offline_payload = {
+                let mut st = hub_state.lock().await;
+                st.build_device_payload(&args.plugin_id, args.slot, 1, false)
+            };
+            let _ = t.push_desktop_data(&offline_payload).await;
+            let _ = t.set_cli_connected(false).await;
+        }
+    }
+    ui::success("Agent 聚合服务已停止");
+    Ok(())
+}
+
+async fn handle_http_or_ws(
+    mut stream: TcpStream,
+    state: Arc<Mutex<AgentHubState>>,
+    notify: Arc<Notify>,
+    ws_tx: broadcast::Sender<String>,
+    plugin_id: String,
+    slot: Option<usize>,
+    ttl_sec: u64,
+) -> std::io::Result<()> {
+    // Peek headers first to detect WebSocket upgrade cleanly
+    let mut peek_buf = vec![0u8; 4096];
+    let n = stream.peek(&mut peek_buf).await?;
+    if n == 0 {
+        return Ok(());
+    }
+    let peek_str = String::from_utf8_lossy(&peek_buf[..n]);
+    let is_ws = peek_str
+        .lines()
+        .next()
+        .map(|l| l.starts_with("GET /ws"))
+        .unwrap_or(false)
+        && peek_str.to_ascii_lowercase().contains("upgrade: websocket");
+
+    if is_ws {
+        if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
+            // Send current snapshot immediately on connect
+            let initial = {
+                let mut st = state.lock().await;
+                st.build_device_payload(&plugin_id, slot, ttl_sec, true)
+            };
+            let _ = ws.send(Message::Text(initial.to_string().into())).await;
+
+            let mut rx = ws_tx.subscribe();
+            loop {
+                tokio::select! {
+                    msg = rx.recv() => {
+                        match msg {
+                            Ok(txt) => {
+                                if ws.send(Message::Text(txt.into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(_) => break,
+                        }
+                    }
+                    incoming = ws.next() => {
+                        match incoming {
+                            Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                            Some(Ok(Message::Ping(p))) => {
+                                let _ = ws.send(Message::Pong(p)).await;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    // Standard lightweight HTTP/1.1 request reader
+    let mut raw = Vec::with_capacity(2048);
+    let mut tmp = [0u8; 2048];
+    let mut header_end = None;
+    let mut content_len = 0usize;
+
+    loop {
+        let r = stream.read(&mut tmp).await?;
+        if r == 0 {
+            break;
+        }
+        raw.extend_from_slice(&tmp[..r]);
+        if header_end.is_none() {
+            if let Some(pos) = find_subsequence(&raw, b"\r\n\r\n") {
+                header_end = Some(pos + 4);
+                let hdrs = String::from_utf8_lossy(&raw[..pos]);
+                for line in hdrs.lines().skip(1) {
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(hend) = header_end {
+            if raw.len() >= hend + content_len || raw.len() > 512 * 1024 {
+                break;
+            }
+        } else if raw.len() > 16 * 1024 {
+            break;
+        }
+    }
+
+    let Some(hend) = header_end else {
+        return Ok(());
+    };
+    let head = String::from_utf8_lossy(&raw[..hend - 4]);
+    let req_line = head.lines().next().unwrap_or("");
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("/");
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let body_slice = &raw[hend..raw.len().min(hend + content_len)];
+
+    let (status_line, resp_json) = if method == "GET" && path == "/health" {
+        ("200 OK", json!({ "ok": true }))
+    } else if method == "GET" && path == "/status" {
+        let mut st = state.lock().await;
+        let payload = st.build_device_payload(&plugin_id, slot, ttl_sec, true);
+        ("200 OK", payload)
+    } else if method == "POST" && path == "/clear" {
+        let clear_all = query.contains("all=1") || query.contains("all=true");
+        let payload = {
+            let mut st = state.lock().await;
+            st.clear(clear_all);
+            st.build_device_payload(&plugin_id, slot, ttl_sec, true)
+        };
+        let _ = ws_tx.send(payload.to_string());
+        notify.notify_one();
+        ("200 OK", json!({ "ok": true }))
+    } else if method == "POST" && path.starts_with("/hook/") {
+        let agent_slug = path.trim_start_matches("/hook/");
+        if let Some(agent) = AgentKind::from_str_loose(agent_slug) {
+            let event_hint = parse_query_param(query, "event").unwrap_or_default();
+            let parsed: Value = serde_json::from_slice(body_slice).unwrap_or_else(|_| json!({}));
+            let (summary, payload) = {
+                let mut st = state.lock().await;
+                let s = st.ingest_hook(agent, &event_hint, &parsed);
+                let p = st.build_device_payload(&plugin_id, slot, ttl_sec, true);
+                (s, p)
+            };
+            let ts = Local::now().format("%H:%M:%S");
+            println!("{} {} {}", format!("[{ts}]").dimmed(), "HOOK".green().bold(), summary);
+            let _ = ws_tx.send(payload.to_string());
+            notify.notify_one();
+            ("200 OK", json!({ "ok": true }))
+        } else {
+            (
+                "400 Bad Request",
+                json!({ "ok": false, "error": format!("unknown agent '{agent_slug}'") }),
+            )
+        }
+    } else {
+        ("404 Not Found", json!({ "ok": false, "error": "not found" }))
+    };
+
+    let body_bytes = resp_json.to_string();
+    let resp = format!(
+        "HTTP/1.1 {status_line}\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n\
+         {body_bytes}",
+        body_bytes.len()
+    );
+    stream.write_all(resp.as_bytes()).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn parse_query_param(query: &str, key: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn codex_init_preserves_existing_hooks_and_is_idempotent() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("hooks.json");
+        fs::write(
+            &path,
+            r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo custom"}]}]}}"#,
+        )
+        .unwrap();
+
+        install_codex_hooks(&path, "/usr/local/bin/code-buddy", "127.0.0.1", 17890).unwrap();
+        install_codex_hooks(&path, "/usr/local/bin/code-buddy", "127.0.0.1", 17890).unwrap();
+
+        let val: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let stop = val["hooks"]["Stop"].as_array().unwrap();
+        // 1 custom + 1 code-buddy (deduplicated)
+        assert_eq!(stop.len(), 2);
+        assert!(val["hooks"]["PermissionRequest"].as_array().unwrap().len() == 1);
+
+        let removed = remove_codex_hooks(&path).unwrap();
+        assert!(removed >= 7);
+        let after: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(after["hooks"]["Stop"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn agy_init_and_remove_keeps_other_named_hooks() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("hooks.json");
+        fs::write(&path, r#"{"my-lint":{"enabled":true}}"#).unwrap();
+
+        install_agy_hooks(&path, "/usr/local/bin/code-buddy", "127.0.0.1", 17890).unwrap();
+        let val: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(val.get("my-lint").is_some());
+        assert!(val.get(AGY_HOOK_KEY).is_some());
+
+        let removed = remove_agy_hooks(&path).unwrap();
+        assert_eq!(removed, 1);
+        let after: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(after.get("my-lint").is_some());
+        assert!(after.get(AGY_HOOK_KEY).is_none());
+    }
+
+    #[test]
+    fn state_machine_maps_all_four_statuses_and_sorts_urgent_first() {
+        let mut hub = AgentHubState::new(Duration::from_secs(180));
+        hub.ingest_hook(
+            AgentKind::Zcode,
+            "UserPromptSubmit",
+            &json!({"session_id":"z1","prompt":"重构网络模块"}),
+        );
+        hub.ingest_hook(
+            AgentKind::Codex,
+            "PermissionRequest",
+            &json!({"session_id":"c1","prompt":"推送分支","tool_name":"exec_command","tool_input":{"command":"git push"}}),
+        );
+        hub.ingest_hook(
+            AgentKind::Agy,
+            "PreToolUse",
+            &json!({"conversationId":"a1","lastUserInput":"设计原型","toolCall":{"name":"ask_question","args":{"questions":[{"question":"选择方案 A 还是 B?"}]}}}),
+        );
+        hub.ingest_hook(
+            AgentKind::Agy,
+            "Stop",
+            &json!({"conversationId":"a2","lastUserInput":"跑单测","terminationReason":"ERROR","error":"network timeout"}),
+        );
+
+        let payload = hub.build_device_payload("desktop2_agent", None, 90, true);
+        let items = payload["items"].as_array().unwrap();
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0]["status"], "approval");
+        assert_eq!(items[1]["status"], "confirm");
+        assert_eq!(items[2]["status"], "error");
+        assert_eq!(items[3]["status"], "running");
+        assert_eq!(items[0]["ticking"], true);
+        assert_eq!(items[2]["ticking"], false);
+        assert_eq!(payload["vars"]["agent.summary_urgent"], "1");
+    }
+
+    #[test]
+    fn auto_prunes_completed_tasks_when_exceeding_12() {
+        let mut hub = AgentHubState::new(Duration::from_secs(180));
+        for i in 0..10 {
+            hub.ingest_hook(
+                AgentKind::Codex,
+                "UserPromptSubmit",
+                &json!({"session_id": format!("r{i}"), "prompt": format!("活跃任务 {i}")}),
+            );
+        }
+        for i in 0..3 {
+            hub.ingest_hook(
+                AgentKind::Zcode,
+                "Stop",
+                &json!({"session_id": format!("d{i}"), "prompt": format!("已完成任务 {i}")}),
+            );
+        }
+        // Adding the 13th task triggers auto-pruning of completed tasks, leaving 10 active tasks.
+        let payload = hub.build_device_payload("desktop2_agent", None, 90, true);
+        let items = payload["items"].as_array().unwrap();
+        assert_eq!(items.len(), 10);
+        assert!(items.iter().all(|it| it["status"] != "done"));
+    }
+}

@@ -1,0 +1,219 @@
+[
+  { "op": "hline", "x": 0, "y": 33, "w": 400 },
+  { "op": "hline", "x": 0, "y": 242, "w": 400 },
+
+  {
+    "op": "cond_if",
+    "var": "hub.online",
+    "children": [
+      {
+        "op": "pill",
+        "x": 10,
+        "y": 9,
+        "text": "{{agent.summary_pill}}",
+        "font": "zh12",
+        "filled_var": "agent.summary_urgent"
+      },
+      {
+        "op": "text",
+        "x": 96,
+        "y": 10,
+        "text": "{{agent.summary_meta}}",
+        "font": "zh12",
+        "max_w": 196,
+        "truncate": true
+      },
+      { "op": "icon", "name": "hub_on", "x": 298, "y": 13 }
+    ],
+    "else_children": [
+      {
+        "op": "pill",
+        "x": 10,
+        "y": 9,
+        "text": "未连接 HUB",
+        "font": "zh12",
+        "filled": false
+      },
+      {
+        "op": "text",
+        "x": 96,
+        "y": 10,
+        "text": "需运行 CLI 启动聚合服务",
+        "font": "zh12",
+        "max_w": 196,
+        "truncate": true
+      },
+      { "op": "icon", "name": "hub_off", "x": 298, "y": 13 }
+    ]
+  },
+  { "op": "text", "x": 309, "y": 10, "text": "HUB", "font": "zh12" },
+  { "op": "text", "x": 390, "y": 9, "text": "{{time.hhmm}}", "font": "num15", "align": "right" },
+
+  {
+    "op": "cond_if",
+    "var": "hub.online",
+    "children": [
+      {
+        "op": "cond_if",
+        "var": "items.has_any",
+        "children": [
+          {
+            "op": "cond_if",
+            "var": "item.0.present",
+            "children": [
+              {
+                "op": "cond_if",
+                "var": "item.0.status",
+                "eq": "error",
+                "children": [
+                  { "op": "icon", "name": "err_bar", "x": 0, "y": 38 }
+                ],
+                "else_children": [
+                  {
+                    "op": "cond_if",
+                    "var": "item.0.urgent",
+                    "children": [
+                      { "op": "fill_rect", "x": 0, "y": 38, "w": 4, "h": 44 }
+                    ]
+                  }
+                ]
+              },
+              { "op": "icon", "name": "generic", "name_var": "item.0.agent", "x": 12, "y": 48 },
+              { "op": "text", "x": 44, "y": 41, "text": "{{item.0.title}}", "font": "zh14", "max_w": 276, "truncate": true },
+              { "op": "pill", "right_x": 390, "y": 41, "text": "{{item.0.status_label}}", "font": "zh12", "filled_var": "item.0.filled" },
+              { "op": "text", "x": 44, "y": 64, "text": "{{item.0.detail}}", "font": "zh12", "max_w": 292, "truncate": true },
+              { "op": "text", "x": 390, "y": 64, "text": "{{item.0.elapsed}}", "font": "zh12", "align": "right" }
+            ]
+          },
+          {
+            "op": "cond_if",
+            "var": "item.1.present",
+            "children": [
+              { "op": "dashed_hline", "x": 10, "y": 86, "w": 380, "dash": 2, "gap": 2 },
+              {
+                "op": "cond_if",
+                "var": "item.1.status",
+                "eq": "error",
+                "children": [
+                  { "op": "icon", "name": "err_bar", "x": 0, "y": 90 }
+                ],
+                "else_children": [
+                  {
+                    "op": "cond_if",
+                    "var": "item.1.urgent",
+                    "children": [
+                      { "op": "fill_rect", "x": 0, "y": 90, "w": 4, "h": 44 }
+                    ]
+                  }
+                ]
+              },
+              { "op": "icon", "name": "generic", "name_var": "item.1.agent", "x": 12, "y": 100 },
+              { "op": "text", "x": 44, "y": 93, "text": "{{item.1.title}}", "font": "zh14", "max_w": 276, "truncate": true },
+              { "op": "pill", "right_x": 390, "y": 93, "text": "{{item.1.status_label}}", "font": "zh12", "filled_var": "item.1.filled" },
+              { "op": "text", "x": 44, "y": 116, "text": "{{item.1.detail}}", "font": "zh12", "max_w": 292, "truncate": true },
+              { "op": "text", "x": 390, "y": 116, "text": "{{item.1.elapsed}}", "font": "zh12", "align": "right" }
+            ]
+          },
+          {
+            "op": "cond_if",
+            "var": "item.2.present",
+            "children": [
+              { "op": "dashed_hline", "x": 10, "y": 138, "w": 380, "dash": 2, "gap": 2 },
+              {
+                "op": "cond_if",
+                "var": "item.2.status",
+                "eq": "error",
+                "children": [
+                  { "op": "icon", "name": "err_bar", "x": 0, "y": 142 }
+                ],
+                "else_children": [
+                  {
+                    "op": "cond_if",
+                    "var": "item.2.urgent",
+                    "children": [
+                      { "op": "fill_rect", "x": 0, "y": 142, "w": 4, "h": 44 }
+                    ]
+                  }
+                ]
+              },
+              { "op": "icon", "name": "generic", "name_var": "item.2.agent", "x": 12, "y": 152 },
+              { "op": "text", "x": 44, "y": 145, "text": "{{item.2.title}}", "font": "zh14", "max_w": 276, "truncate": true },
+              { "op": "pill", "right_x": 390, "y": 145, "text": "{{item.2.status_label}}", "font": "zh12", "filled_var": "item.2.filled" },
+              { "op": "text", "x": 44, "y": 168, "text": "{{item.2.detail}}", "font": "zh12", "max_w": 292, "truncate": true },
+              { "op": "text", "x": 390, "y": 168, "text": "{{item.2.elapsed}}", "font": "zh12", "align": "right" }
+            ]
+          },
+          {
+            "op": "cond_if",
+            "var": "item.3.present",
+            "children": [
+              { "op": "dashed_hline", "x": 10, "y": 190, "w": 380, "dash": 2, "gap": 2 },
+              {
+                "op": "cond_if",
+                "var": "item.3.status",
+                "eq": "error",
+                "children": [
+                  { "op": "icon", "name": "err_bar", "x": 0, "y": 194 }
+                ],
+                "else_children": [
+                  {
+                    "op": "cond_if",
+                    "var": "item.3.urgent",
+                    "children": [
+                      { "op": "fill_rect", "x": 0, "y": 194, "w": 4, "h": 44 }
+                    ]
+                  }
+                ]
+              },
+              { "op": "icon", "name": "generic", "name_var": "item.3.agent", "x": 12, "y": 204 },
+              { "op": "text", "x": 44, "y": 197, "text": "{{item.3.title}}", "font": "zh14", "max_w": 276, "truncate": true },
+              { "op": "pill", "right_x": 390, "y": 197, "text": "{{item.3.status_label}}", "font": "zh12", "filled_var": "item.3.filled" },
+              { "op": "text", "x": 44, "y": 220, "text": "{{item.3.detail}}", "font": "zh12", "max_w": 292, "truncate": true },
+              { "op": "text", "x": 390, "y": 220, "text": "{{item.3.elapsed}}", "font": "zh12", "align": "right" }
+            ]
+          }
+        ],
+        "else_children": [
+          { "op": "icon", "name": "codex", "x": 154, "y": 78 },
+          { "op": "icon", "name": "agy", "x": 188, "y": 78 },
+          { "op": "icon", "name": "zcode", "x": 222, "y": 78 },
+          { "op": "text", "x": 200, "y": 116, "text": "当前无活跃 Agent 任务", "font": "zh14", "align": "center" },
+          { "op": "text", "x": 200, "y": 140, "text": "已接入 Codex · Antigravity · ZCode", "font": "zh12", "align": "center" },
+          { "op": "text", "x": 200, "y": 160, "text": "任务启动、待确认或待审批时将即时刷新", "font": "zh12", "align": "center" }
+        ]
+      }
+    ],
+    "else_children": [
+      { "op": "icon", "name": "codex", "x": 154, "y": 68 },
+      { "op": "icon", "name": "agy", "x": 188, "y": 68 },
+      { "op": "icon", "name": "zcode", "x": 222, "y": 68 },
+      { "op": "text", "x": 200, "y": 106, "text": "本地 Agent 聚合服务未开启", "font": "zh14", "align": "center" },
+      { "op": "text", "x": 200, "y": 130, "text": "在电脑终端运行以下指令即可实时同步状态", "font": "zh12", "align": "center" },
+      { "op": "round_rect", "x": 112, "y": 154, "w": 176, "h": 24, "r": 4 },
+      { "op": "text", "x": 200, "y": 160, "text": "code-buddy agent serve", "font": "zh12", "align": "center" }
+    ]
+  },
+
+  {
+    "op": "cond_if",
+    "var": "hub.online",
+    "children": [
+      { "op": "text", "x": 10, "y": 251, "text": "{{agent.footer_left}}", "font": "zh12", "max_w": 248, "truncate": true },
+      {
+        "op": "cond_if",
+        "var": "page.multi",
+        "children": [
+          { "op": "pill", "right_x": 390, "y": 249, "text": "{{page.label}}", "font": "zh12", "filled": false },
+          { "op": "text", "x": 348, "y": 251, "text": "上下翻页", "font": "zh12", "align": "right" }
+        ],
+        "else_children": [
+          { "op": "text", "x": 390, "y": 251, "text": "{{agent.footer_right}}", "font": "zh12", "align": "right" }
+        ]
+      }
+    ],
+    "else_children": [
+      { "op": "text", "x": 10, "y": 251, "text": "支持: Codex / AGY / ZCode", "font": "zh12" },
+      { "op": "text", "x": 390, "y": 251, "text": "离线待命", "font": "zh12", "align": "right" }
+    ]
+  }
+]

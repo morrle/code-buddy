@@ -209,6 +209,7 @@ public:
         int64_t last_sync_us = esp_timer_get_time();
         int64_t last_switch_us = last_sync_us;
         int64_t last_minus_one_refresh_us = last_sync_us;
+        int64_t last_plugin_tick_us = last_sync_us;
         int64_t last_battery_guard_us = last_sync_us;
         int low_battery_hits = 0;
         uint32_t last_stream_rev = GlobalTextStream().Revision();
@@ -253,6 +254,20 @@ public:
             if (plugins_changed_event_.exchange(false, std::memory_order_acq_rel)) {
                 RebindPlugins();
                 RenderActiveScreen(true);
+                last_plugin_tick_us = esp_timer_get_time();
+            }
+
+            // Immediate partial refresh when CLI pushes live data to the currently visible desktop.
+            if (plugin_data_dirty_.exchange(false, std::memory_order_acq_rel)) {
+                const size_t updated_slot =
+                    plugin_data_slot_.load(std::memory_order_acquire);
+                if (!page_manager_.IsShowingMinusOne() &&
+                    page_manager_.ActiveIndex() == updated_slot) {
+                    RefreshLocalTime();
+                    RenderActiveScreen(false);
+                    last_rendered_min = GetLocalTimeSnapshot().first.tm_min;
+                    last_plugin_tick_us = esp_timer_get_time();
+                }
             }
 
             // Execute CLI-requested full screen render (e.g. from network.refresh).
@@ -292,12 +307,13 @@ public:
             const bool has_btn = board_.WaitButton(&event, poll_ticks);
 
             if (has_btn) {
-                if (event.button == ZectrixButton::kDown &&
+                // Simultaneous UP + DOWN long-press (3s) -> Shutdown everywhere.
+                if (event.button == ZectrixButton::kUpDown &&
                     event.action == ZectrixButtonAction::kLongPress) {
                     Shutdown();
                 }
 
-                // Long-press OK enters official-style Settings page.
+                // Long-press OK (1.5s) enters official-style Settings page.
                 if (event.button == ZectrixButton::kOk &&
                     event.action == ZectrixButtonAction::kLongPress) {
                     OpenSettings();
@@ -312,7 +328,8 @@ public:
                     continue;
                 }
 
-                if (event.action == ZectrixButtonAction::kClick) {
+                // Long-press UP / DOWN (1.5s) switches between Desktops & Minus-One screen.
+                if (event.action == ZectrixButtonAction::kLongPress) {
                     if (page_manager_.IsShowingMinusOne()) {
                         if (event.button == ZectrixButton::kDown) {
                             page_manager_.ExitMinusOne();
@@ -321,7 +338,50 @@ public:
                             last_rendered_min =
                                 GetLocalTimeSnapshot().first.tm_min;
                             last_switch_us = esp_timer_get_time();
-                        } else if (event.button == ZectrixButton::kOk) {
+                        }
+                    } else {
+                        if (event.button == ZectrixButton::kUp) {
+                            // On Desktop 1 (slot 0), long-press UP enters Minus-One Screen.
+                            if (page_manager_.ActiveIndex() == 0 &&
+                                page_manager_.ShowMinusOne()) {
+                                minus_one_.SetMetrics(SampleMetricsThreadSafe());
+                                last_stream_rev = GlobalTextStream().Revision();
+                                RenderActiveScreen(true);
+                                last_minus_one_refresh_us = esp_timer_get_time();
+                            } else if (CycleVisiblePage(-1)) {
+                                RenderActiveScreen(true);
+                                last_switch_us = esp_timer_get_time();
+                            }
+                        } else if (event.button == ZectrixButton::kDown) {
+                            if (CycleVisiblePage(1)) {
+                                RenderActiveScreen(true);
+                                last_switch_us = esp_timer_get_time();
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                // Double-click OK triggers in-desktop quick action (e.g. clear completed tasks).
+                if (event.button == ZectrixButton::kOk &&
+                    event.action == ZectrixButtonAction::kDoubleClick) {
+                    if (!page_manager_.IsShowingMinusOne()) {
+                        Note4Page* active = page_manager_.ActivePage();
+                        if (active != nullptr && active->OnOkDoubleClick()) {
+                            RefreshLocalTime();
+                            RenderActiveScreen(false);
+                            last_rendered_min =
+                                GetLocalTimeSnapshot().first.tm_min;
+                            last_plugin_tick_us = esp_timer_get_time();
+                        }
+                    }
+                    continue;
+                }
+
+                // Short-press UP / DOWN is reserved for in-desktop paging / selection.
+                if (event.action == ZectrixButtonAction::kClick) {
+                    if (page_manager_.IsShowingMinusOne()) {
+                        if (event.button == ZectrixButton::kOk) {
                             if (GlobalTextStream().HasActiveStream()) {
                                 GlobalTextStream().Clear();
                                 last_stream_rev = GlobalTextStream().Revision();
@@ -343,22 +403,17 @@ public:
                             RenderActiveScreen(true);
                             last_rendered_min =
                                 GetLocalTimeSnapshot().first.tm_min;
-                        } else if (event.button == ZectrixButton::kUp) {
-                            // On Desktop 1 (slot 0), UP enters permanent Minus-One Screen.
-                            if (page_manager_.ActiveIndex() == 0 &&
-                                page_manager_.ShowMinusOne()) {
-                                minus_one_.SetMetrics(SampleMetricsThreadSafe());
-                                last_stream_rev = GlobalTextStream().Revision();
-                                RenderActiveScreen(true);
-                                last_minus_one_refresh_us = esp_timer_get_time();
-                            } else if (CycleVisiblePage(-1)) {
-                                RenderActiveScreen(true);
-                                last_switch_us = esp_timer_get_time();
-                            }
-                        } else if (event.button == ZectrixButton::kDown) {
-                            if (CycleVisiblePage(1)) {
-                                RenderActiveScreen(true);
-                                last_switch_us = esp_timer_get_time();
+                        } else if (event.button == ZectrixButton::kUp ||
+                                   event.button == ZectrixButton::kDown) {
+                            Note4Page* active = page_manager_.ActivePage();
+                            const int delta =
+                                (event.button == ZectrixButton::kUp) ? -1 : 1;
+                            if (active != nullptr &&
+                                active->OnUpDownClick(delta)) {
+                                RefreshLocalTime();
+                                RenderActiveScreen(false);
+                                last_rendered_min =
+                                    GetLocalTimeSnapshot().first.tm_min;
                             }
                         }
                     }
@@ -385,6 +440,21 @@ public:
                     last_minus_one_refresh_us = now_us;
                     minus_one_.SetMetrics(SampleMetricsThreadSafe());
                     RenderActiveScreen(false);
+                }
+            }
+
+            // Active-only live desktop periodic partial refresh (e.g. 15s local elapsed timers).
+            if (!page_manager_.IsShowingMinusOne()) {
+                Note4Page* active = page_manager_.ActivePage();
+                int64_t tick_interval_us = 0;
+                if (active != nullptr &&
+                    active->NeedsPeriodicPartialRefresh(now_us,
+                                                        &tick_interval_us) &&
+                    (now_us - last_plugin_tick_us) >= tick_interval_us) {
+                    last_plugin_tick_us = now_us;
+                    RefreshLocalTime();
+                    RenderActiveScreen(false);
+                    last_rendered_min = GetLocalTimeSnapshot().first.tm_min;
                 }
             }
 
@@ -608,6 +678,11 @@ private:
 
         cb.on_cli_session_changed = [this]() {
             status_bar_dirty_.store(true, std::memory_order_release);
+        };
+
+        cb.on_plugin_data_updated = [this](size_t slot_index) {
+            plugin_data_slot_.store(slot_index, std::memory_order_release);
+            plugin_data_dirty_.store(true, std::memory_order_release);
         };
 
         cli_server_ = std::make_unique<Note4CliServer>(std::move(cb));
@@ -1059,6 +1134,8 @@ private:
     std::atomic<uint32_t> wifi_connected_ip_{0};
     std::atomic<bool> wifi_stopped_event_{false};
     std::atomic<bool> plugins_changed_event_{false};
+    std::atomic<bool> plugin_data_dirty_{false};
+    std::atomic<size_t> plugin_data_slot_{0};
     std::atomic<bool> status_bar_dirty_{false};
     std::atomic<bool> full_render_requested_{false};
     std::atomic<int> pending_power_action_{0};  // 1=reboot, 2=shutdown

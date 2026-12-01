@@ -71,6 +71,7 @@ public:
 
     size_t Count() const;
     std::shared_ptr<Note4DesktopPlugin> At(size_t index) const;
+    std::shared_ptr<Note4DesktopPlugin> FindById(const std::string& id) const;
     std::vector<Note4PluginSlotInfo> ListSlots() const;
 
 private:

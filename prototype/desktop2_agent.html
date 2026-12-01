@@ -1,0 +1,1555 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Zectrix NOTE4 · 桌面 2 原型（Agent 任务看板 · 400×300）</title>
+  <style>
+    :root {
+      --studio-bg: #16181c;
+      --panel-bg: #1f2228;
+      --panel-border: #2e333d;
+      --text-main: #eceef2;
+      --text-muted: #9aa2b1;
+      --accent: #4d8dff;
+      --epd-paper: #efeee8;
+      --epd-ink: #141412;
+      --scale: 2;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro SC", "PingFang SC",
+        "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      background: var(--studio-bg);
+      color: var(--text-main);
+      min-height: 100vh;
+      display: grid;
+      grid-template-columns: 1fr 370px;
+    }
+
+    @media (max-width: 1120px) {
+      body {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    /* ---------------- Left Stage ---------------- */
+    .stage {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 26px 24px 36px;
+      gap: 16px;
+      overflow: auto;
+    }
+
+    .stage-header {
+      text-align: center;
+    }
+
+    .stage-header h1 {
+      font-size: 18px;
+      font-weight: 600;
+      letter-spacing: 0.3px;
+    }
+
+    .stage-header p {
+      margin-top: 4px;
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .seg-group {
+      display: inline-flex;
+      background: var(--panel-bg);
+      border: 1px solid var(--panel-border);
+      border-radius: 8px;
+      padding: 3px;
+      gap: 2px;
+    }
+
+    .seg-btn {
+      border: none;
+      background: transparent;
+      color: var(--text-muted);
+      font-size: 12px;
+      padding: 5px 10px;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: background 0.15s, color 0.15s;
+    }
+
+    .seg-btn:hover {
+      color: var(--text-main);
+    }
+
+    .seg-btn.active {
+      background: #333945;
+      color: #fff;
+      font-weight: 500;
+    }
+
+    /* Device Bezel */
+    .bezel-wrap {
+      transform: scale(var(--scale));
+      transform-origin: top center;
+      margin-bottom: calc((300px + 54px) * (var(--scale) - 1));
+    }
+
+    .device-bezel {
+      background: linear-gradient(145deg, #f4f3ef, #e4e2dc);
+      padding: 22px 24px 26px;
+      border-radius: 18px;
+      box-shadow:
+        0 24px 60px rgba(0, 0, 0, 0.55),
+        inset 0 1px 0 rgba(255, 255, 255, 0.9),
+        inset 0 -2px 4px rgba(0, 0, 0, 0.08);
+      position: relative;
+      display: inline-flex;
+      flex-direction: column;
+      align-items: center;
+    }
+
+    .device-screen-recess {
+      padding: 3px;
+      background: #c8c5bc;
+      border-radius: 4px;
+      box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.3);
+      position: relative;
+    }
+
+    .device-brand {
+      margin-top: 9px;
+      font-size: 8px;
+      letter-spacing: 2.2px;
+      color: #8b887f;
+      font-weight: 600;
+      user-select: none;
+    }
+
+    /* Exact 400x300 EPD Viewport */
+    .epd-screen {
+      width: 400px;
+      height: 300px;
+      background: var(--epd-paper);
+      color: var(--epd-ink);
+      position: relative;
+      overflow: hidden;
+      user-select: none;
+    }
+
+    .epd-screen.mode-1bpp {
+      --epd-paper: #ffffff;
+      --epd-ink: #000000;
+    }
+
+    .epd-screen:not(.mode-1bpp)::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      background-image: radial-gradient(rgba(0, 0, 0, 0.025) 0.5px, transparent 0.5px);
+      background-size: 3px 3px;
+    }
+
+    /* ---------------- Shared Top Status Bar (400 x 28) ---------------- */
+    .status-bar {
+      width: 400px;
+      height: 28px;
+      border-bottom: 1px solid var(--epd-ink);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 10px;
+      position: relative;
+      z-index: 2;
+    }
+
+    .sb-left {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .page-dots {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .page-dot {
+      width: 5px;
+      height: 5px;
+      border-radius: 50%;
+      border: 1px solid var(--epd-ink);
+    }
+
+    .page-dot.active {
+      background: var(--epd-ink);
+    }
+
+    .sb-title {
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.3px;
+      white-space: nowrap;
+    }
+
+    .sb-right {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+    }
+
+    .sb-icon-slot {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .sb-bat-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      margin-left: 1px;
+    }
+
+    .sb-pct {
+      font-family: "SF Mono", "Menlo", "Monaco", monospace;
+      font-size: 11px;
+      font-weight: 700;
+      line-height: 1;
+      letter-spacing: -0.2px;
+    }
+
+    /* ---------------- Desktop 2 Agent Board (400 x 272) ---------------- */
+    .agent-board {
+      width: 400px;
+      height: 272px;
+      display: flex;
+      flex-direction: column;
+    }
+
+    /* Zone 1: Summary Strip (400 x 34) */
+    .summary-strip {
+      height: 34px;
+      border-bottom: 1px solid var(--epd-ink);
+      padding: 0 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .summary-left {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+    }
+
+    .summary-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      height: 18px;
+      padding: 0 6px;
+      border-radius: 3px;
+      font-size: 11px;
+      font-weight: 700;
+      line-height: 1;
+      border: 1.5px solid var(--epd-ink);
+      white-space: nowrap;
+    }
+
+    .summary-pill.urgent {
+      background: var(--epd-ink);
+      color: var(--epd-paper);
+    }
+
+    .summary-pill.normal {
+      background: transparent;
+      color: var(--epd-ink);
+    }
+
+    .summary-meta {
+      font-size: 11px;
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .summary-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .hub-tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-family: "SF Mono", "Menlo", "Monaco", monospace;
+      font-size: 10px;
+      font-weight: 700;
+    }
+
+    .hub-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      border: 1.5px solid var(--epd-ink);
+      display: inline-block;
+    }
+
+    .hub-dot.online {
+      background: var(--epd-ink);
+    }
+
+    .summary-clock {
+      font-family: "SF Mono", "Menlo", "Monaco", monospace;
+      font-size: 13px;
+      font-weight: 800;
+      letter-spacing: -0.3px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Zone 2: Task List (400 x 208 -> 4 rows x 52px) */
+    .task-list {
+      height: 208px;
+      display: flex;
+      flex-direction: column;
+      flex-shrink: 0;
+    }
+
+    .task-row {
+      height: 52px;
+      padding: 0 10px 0 12px;
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      position: relative;
+      flex-shrink: 0;
+    }
+
+    .task-row + .task-row {
+      border-top: 1px dashed var(--epd-ink);
+    }
+
+    /* Left urgency bar for 1bpp quick scan */
+    .task-row.urgent-approval::before {
+      content: "";
+      position: absolute;
+      left: 0;
+      top: 4px;
+      bottom: 4px;
+      width: 4px;
+      background: var(--epd-ink);
+    }
+
+    .task-row.urgent-confirm::before {
+      content: "";
+      position: absolute;
+      left: 0;
+      top: 4px;
+      bottom: 4px;
+      width: 4px;
+      background: var(--epd-ink);
+    }
+
+    .task-row.urgent-error::before {
+      content: "";
+      position: absolute;
+      left: 0;
+      top: 4px;
+      bottom: 4px;
+      width: 4px;
+      background: repeating-linear-gradient(
+        180deg,
+        var(--epd-ink) 0px,
+        var(--epd-ink) 4px,
+        transparent 4px,
+        transparent 7px
+      );
+    }
+
+    .agent-icon-box {
+      width: 24px;
+      height: 24px;
+      flex-shrink: 0;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .task-body {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .task-top-line {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .task-title {
+      font-size: 13.5px;
+      font-weight: 700;
+      line-height: 1.15;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      min-width: 0;
+    }
+
+    .status-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      height: 17px;
+      padding: 0 5px;
+      border-radius: 3px;
+      font-size: 10.5px;
+      font-weight: 700;
+      line-height: 1;
+      white-space: nowrap;
+      flex-shrink: 0;
+      border: 1.5px solid var(--epd-ink);
+    }
+
+    .status-badge.filled {
+      background: var(--epd-ink);
+      color: var(--epd-paper);
+    }
+
+    .status-badge.outline {
+      background: transparent;
+      color: var(--epd-ink);
+    }
+
+    .status-badge.dashed {
+      background: transparent;
+      color: var(--epd-ink);
+      border-style: dashed;
+    }
+
+    .task-sub-line {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .task-detail {
+      font-size: 11px;
+      font-weight: 500;
+      line-height: 1.1;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      min-width: 0;
+    }
+
+    .task-elapsed {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      font-family: "SF Mono", "Menlo", "Monaco", monospace;
+      font-size: 11.5px;
+      font-weight: 700;
+      line-height: 1;
+      letter-spacing: -0.2px;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    /* Empty / Offline State inside 208px body */
+    .empty-state {
+      height: 208px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      padding: 16px 24px;
+      text-align: center;
+    }
+
+    .empty-icons {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+    }
+
+    .empty-title {
+      font-size: 14px;
+      font-weight: 700;
+    }
+
+    .empty-sub {
+      font-size: 11px;
+      font-weight: 500;
+      line-height: 1.5;
+    }
+
+    .empty-cmd {
+      font-family: "SF Mono", "Menlo", "Monaco", monospace;
+      font-size: 10.5px;
+      font-weight: 700;
+      padding: 3px 8px;
+      border: 1.5px solid var(--epd-ink);
+      border-radius: 4px;
+    }
+
+    /* Zone 3: Footer Strip (400 x 30) */
+    .footer-strip {
+      height: 30px;
+      border-top: 1px solid var(--epd-ink);
+      padding: 0 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .footer-agents {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 11px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+
+    .footer-agent-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+    }
+
+    .footer-right {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11px;
+      font-weight: 700;
+      white-space: nowrap;
+    }
+
+    .page-badge {
+      display: inline-flex;
+      align-items: center;
+      height: 16px;
+      padding: 0 5px;
+      border-radius: 3px;
+      border: 1.5px solid var(--epd-ink);
+      font-family: "SF Mono", "Menlo", "Monaco", monospace;
+      font-size: 10px;
+      font-weight: 800;
+      line-height: 1;
+    }
+
+    /* ---------------- Zone Measurement Overlay ---------------- */
+    .zone-overlay {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      display: none;
+      z-index: 10;
+    }
+
+    .zone-overlay.visible {
+      display: block;
+    }
+
+    .zone-box {
+      position: absolute;
+      left: 0;
+      right: 0;
+      border: 1px dashed #e11d48;
+      background: rgba(225, 29, 72, 0.06);
+      font-family: monospace;
+      font-size: 9px;
+      color: #be123c;
+      font-weight: 700;
+      padding: 1px 4px;
+    }
+
+    /* ---------------- Right Control Sidebar ---------------- */
+    .sidebar {
+      background: var(--panel-bg);
+      border-left: 1px solid var(--panel-border);
+      padding: 18px 16px 28px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      overflow-y: auto;
+      max-height: 100vh;
+    }
+
+    .ctrl-section {
+      border-bottom: 1px solid var(--panel-border);
+      padding-bottom: 12px;
+    }
+
+    .ctrl-section:last-child {
+      border-bottom: none;
+    }
+
+    .ctrl-section h2 {
+      font-size: 11.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.7px;
+      color: var(--text-muted);
+      margin-bottom: 9px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .ctrl-row {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      margin-bottom: 9px;
+    }
+
+    .ctrl-row:last-child {
+      margin-bottom: 0;
+    }
+
+    .ctrl-row label {
+      font-size: 12px;
+      color: #d3d8e2;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    .ctrl-inline {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+    }
+
+    input[type="text"],
+    input[type="number"],
+    select {
+      width: 100%;
+      background: #14171b;
+      border: 1px solid #353b47;
+      color: var(--text-main);
+      border-radius: 6px;
+      padding: 5px 7px;
+      font-size: 12px;
+      outline: none;
+    }
+
+    input[type="text"]:focus,
+    input[type="number"]:focus,
+    select:focus {
+      border-color: var(--accent);
+    }
+
+    .chip-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+
+    .chip {
+      border: 1px solid #383e4b;
+      background: #252932;
+      color: #cfd5e1;
+      border-radius: 5px;
+      padding: 4px 8px;
+      font-size: 11px;
+      cursor: pointer;
+    }
+
+    .chip:hover,
+    .chip.active {
+      border-color: var(--accent);
+      background: #283652;
+      color: #fff;
+    }
+
+    .check-row {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 12px;
+      font-size: 12px;
+    }
+
+    .check-row label {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      cursor: pointer;
+    }
+
+    .task-editor-card {
+      background: #171a20;
+      border: 1px solid #303642;
+      border-radius: 7px;
+      padding: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin-bottom: 8px;
+    }
+
+    .task-editor-card:last-child {
+      margin-bottom: 0;
+    }
+
+    .task-editor-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .btn-mini {
+      border: 1px solid #3c4352;
+      background: #262b36;
+      color: #dce2ee;
+      font-size: 11px;
+      padding: 3px 7px;
+      border-radius: 5px;
+      cursor: pointer;
+    }
+
+    .btn-mini:hover {
+      border-color: var(--accent);
+      color: #fff;
+    }
+
+    .btn-mini.danger:hover {
+      border-color: #ef4444;
+      color: #fecaca;
+    }
+
+    .spec-note {
+      font-size: 11px;
+      line-height: 1.6;
+      color: var(--text-muted);
+      background: #17191e;
+      border: 1px solid var(--panel-border);
+      border-radius: 8px;
+      padding: 10px 12px;
+    }
+
+    .spec-note code {
+      color: #dbeafe;
+      font-family: "SF Mono", "Menlo", monospace;
+      font-size: 10.5px;
+    }
+  </style>
+</head>
+<body>
+  <main class="stage">
+    <div class="stage-header">
+      <h1>Zectrix NOTE4 · 桌面 2 原型（Agent 任务看板 · 400×300）</h1>
+      <p>支持多 Agent 并发任务监控（Codex / ZCode / Antigravity），纯 1bpp 强对比分级预警，直接映射 .n4p 插件绘制原语</p>
+    </div>
+
+    <div class="toolbar">
+      <div class="seg-group" id="scaleSwitch">
+        <button class="seg-btn" data-scale="1">1× 原始 400×300</button>
+        <button class="seg-btn" data-scale="1.5">1.5×</button>
+        <button class="seg-btn active" data-scale="2">2× 审视</button>
+      </div>
+      <div class="seg-group" id="modeSwitch">
+        <button class="seg-btn active" data-mode="paper">墨水屏纸感</button>
+        <button class="seg-btn" data-mode="1bpp">纯黑白 1bpp</button>
+      </div>
+      <div class="seg-group">
+        <button class="seg-btn" id="toggleZones">显示尺寸标注</button>
+      </div>
+      <div class="seg-group" title="模拟设备物理按键">
+        <button class="seg-btn" id="btnPagePrev">短按 ↑ 上一页</button>
+        <button class="seg-btn" id="btnPageNext">短按 ↓ 下一页</button>
+        <button class="seg-btn" id="btnClearDone">双击 OK 清已完成</button>
+      </div>
+    </div>
+
+    <div class="bezel-wrap">
+      <div class="device-bezel">
+        <div class="device-screen-recess">
+          <div class="epd-screen" id="epdScreen">
+            <!-- Fixed Top Status Bar (400 x 28) -->
+            <header class="status-bar">
+              <div class="sb-left">
+                <span class="page-dots" title="多桌面指示（当前：桌面 2）">
+                  <span class="page-dot"></span>
+                  <span class="page-dot active"></span>
+                  <span class="page-dot"></span>
+                </span>
+                <span class="sb-title">Agent 看板</span>
+              </div>
+              <div class="sb-right">
+                <span class="sb-icon-slot" id="cliSlot"></span>
+                <span class="sb-icon-slot" id="bleSlot"></span>
+                <span class="sb-icon-slot" id="wifiSlot"></span>
+                <div class="sb-bat-group">
+                  <span class="sb-pct" id="sbPctText">86%</span>
+                  <span class="sb-icon-slot" id="batSlot"></span>
+                </div>
+              </div>
+            </header>
+
+            <!-- Desktop 2 Body (400 x 272) -->
+            <section id="desktopBody"></section>
+
+            <!-- Optional Zone Ruler Overlay -->
+            <div class="zone-overlay" id="zoneOverlay">
+              <div class="zone-box" style="top:0;height:28px;">状态栏 400×28（固件全局固定）</div>
+              <div class="zone-box" style="top:28px;height:34px;">汇总栏 400×34（紧急预警胶囊 + HUB 在线态 + 时钟）</div>
+              <div class="zone-box" style="top:62px;height:52px;">任务槽位 1 · 400×52（4px 告警竖条 + 24×24 Agent 图标 + 标题/状态 + 详情/耗时）</div>
+              <div class="zone-box" style="top:114px;height:52px;">任务槽位 2 · 400×52</div>
+              <div class="zone-box" style="top:166px;height:52px;">任务槽位 3 · 400×52</div>
+              <div class="zone-box" style="top:218px;height:52px;">任务槽位 4 · 400×52</div>
+              <div class="zone-box" style="top:270px;height:30px;">底部统计栏 400×30（各 Agent 计数 + 溢出提示/处理提醒）</div>
+            </div>
+          </div>
+        </div>
+        <div class="device-brand">ZECTRIX NOTE 4 · 4.2" E-PAPER</div>
+      </div>
+    </div>
+  </main>
+
+  <aside class="sidebar">
+    <div class="ctrl-section">
+      <h2>一键场景预览</h2>
+      <div class="chip-list" id="presetList">
+        <button class="chip active" data-preset="paged">多页分页 (10 任务 · 3 页)</button>
+        <button class="chip" data-preset="mixed">单页 4 态</button>
+        <button class="chip" data-preset="running">全部执行中 (3)</button>
+        <button class="chip" data-preset="empty">空闲无任务</button>
+        <button class="chip" data-preset="offline">聚合服务未启动</button>
+      </div>
+      <div class="check-row" style="margin-top: 10px;">
+        <label><input type="checkbox" id="liveTickToggle" checked /> 实时走表（模拟耗时递增）</label>
+        <label><input type="checkbox" id="autoSortToggle" checked /> 按紧急度置顶排序</label>
+      </div>
+    </div>
+
+    <div class="ctrl-section">
+      <h2>
+        <span>当前任务列表（最多展示 4 条）</span>
+        <button class="btn-mini" id="addTaskBtn">+ 添加任务</button>
+      </h2>
+      <div id="taskEditorList"></div>
+    </div>
+
+    <div class="ctrl-section">
+      <h2>顶部状态栏 & 聚合连接</h2>
+      <div class="ctrl-inline ctrl-row">
+        <div style="flex:1">
+          <label>HUB 状态</label>
+          <select id="hubSelect">
+            <option value="online" selected>在线 (USB/Wi-Fi/BLE)</option>
+            <option value="offline">未启动 / 离线</option>
+          </select>
+        </div>
+        <div style="flex:1">
+          <label>时钟</label>
+          <input type="text" id="clockInput" value="22:45" />
+        </div>
+      </div>
+      <div class="ctrl-inline ctrl-row">
+        <div style="flex:1">
+          <label>CLI 徽标</label>
+          <select id="cliSelect">
+            <option value="connected" selected>已连接 (&gt;_)</option>
+            <option value="hidden">隐藏</option>
+          </select>
+        </div>
+        <div style="flex:1">
+          <label>Wi-Fi</label>
+          <select id="wifiSelect">
+            <option value="strong" selected>满格</option>
+            <option value="medium">中等</option>
+            <option value="off">断开</option>
+          </select>
+        </div>
+        <div style="flex:1">
+          <label>BLE</label>
+          <select id="bleSelect">
+            <option value="connected" selected>已连接</option>
+            <option value="advertising">广播</option>
+            <option value="hidden">隐藏</option>
+          </select>
+        </div>
+      </div>
+    </div>
+
+    <div class="spec-note">
+      <strong>交互与固件 1bpp 落地说明：</strong><br />
+      · <strong>全局按键规范</strong>：<code>短按 ↑/↓</code> 桌面内翻页（<code>1/3</code> 循环）；<code>双击 OK</code> 清空已完成任务并更新分页；<code>长按 ↑/↓ (1.5s)</code> 切换桌面/负一屏；<code>长按 ↑+↓ (3s)</code> 全局关机；<code>长按 OK (1.5s)</code> 进设置；<br />
+      · <strong>自动清理与前移补位</strong>：任务数超过 <code>12</code> 条时自动清理「已完成」任务，后续任务顺序上移补位并即时更新总页数；<br />
+      · <strong>超长文本截断</strong>：任务标题（<code>max_w: 276px</code>）与详情（<code>max_w: 292px</code>）在固件按 UTF-8 实际像素宽度自动截断并追加 <code>...</code>，绝不与右侧状态胶囊或耗时重叠；<br />
+      · <strong>本地计时走表（方案 A）</strong>：纯数字 <code>MM:SS</code> 显示（无时间图标），停留桌面 2 时每 <strong>15 秒</strong> 本地局刷走表，下次推送自动校准。
+    </div>
+  </aside>
+
+  <script>
+    // =========================================================================
+    // Status Bar 1bpp Bitmaps (matching firmware/components/note4_ui/status_bar_icons.h)
+    // =========================================================================
+    const WIFI_SIGNAL_BARS = {
+      w: 18, h: 15,
+      strong: [0x00000,0x0001E,0x0001E,0x0001E,0x0001E,0x0079E,0x0079E,0x0079E,0x0079E,0x1E79E,0x1E79E,0x1E79E,0x1E79E,0x1E79E,0x1E79E],
+      medium: [0x00000,0x0001E,0x00012,0x00012,0x00012,0x00792,0x00792,0x00792,0x00792,0x1E792,0x1E792,0x1E792,0x1E792,0x1E792,0x1E79E],
+      off:    [0x0C000,0x0601E,0x03012,0x01812,0x00C12,0x00692,0x00312,0x00592,0x004D2,0x1E462,0x124B2,0x1249A,0x1248C,0x12496,0x1E79B],
+    };
+
+    const BLE_PILL = {
+      w: 25, h: 15,
+      connected:   [0x0FFFFFE,0x1FFFFFF,0x1FFFFFF,0x1FFFFFF,0x1C3BF07,0x1DDBF7F,0x1DDBF7F,0x1C3BF0F,0x1DDBF7F,0x1DDBF7F,0x1C38307,0x1FFFFFF,0x1FFFFFF,0x1FFFFFF,0x0FFFFFE],
+      advertising: [0x0FFFFFE,0x1800003,0x1000001,0x1000001,0x13C40F9,0x1224081,0x1224081,0x13C40F1,0x1224081,0x1224081,0x13C7CF9,0x1000001,0x1000001,0x1800003,0x0FFFFFE],
+    };
+
+    function maskToCrispSvg(mask, w, h) {
+      let rects = '';
+      for (let y = 0; y < h; y++) {
+        const row = mask[y];
+        let x = 0;
+        while (x < w) {
+          if ((row & (1 << (w - 1 - x))) !== 0) {
+            const start = x;
+            while (x < w && (row & (1 << (w - 1 - x))) !== 0) x++;
+            rects += `<rect x="${start}" y="${y}" width="${x - start}" height="1"/>`;
+          } else {
+            x++;
+          }
+        }
+      }
+      return `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" shape-rendering="crispEdges" fill="var(--epd-ink)" aria-hidden="true">${rects}</svg>`;
+    }
+
+    function cliBadgeSvg() {
+      // Crisp 19x15 solid ">_" pill matching firmware CLI status icon
+      return `<svg width="19" height="15" viewBox="0 0 19 15" shape-rendering="crispEdges" aria-hidden="true">
+        <rect x="1" y="0" width="17" height="15" rx="2" fill="var(--epd-ink)"/>
+        <path d="M4 4.5 L8 7.5 L4 10.5" fill="none" stroke="var(--epd-paper)" stroke-width="1.8" stroke-linecap="square"/>
+        <line x1="9.5" y1="10.5" x2="15" y2="10.5" stroke="var(--epd-paper)" stroke-width="1.8"/>
+      </svg>`;
+    }
+
+    function batteryCrispSvg(percent) {
+      const grid = Array.from({ length: 12 }, () => Array(26).fill(0));
+      const setPx = (x, y, v = 1) => {
+        if (x >= 0 && x < 26 && y >= 0 && y < 12) grid[y][x] = v;
+      };
+      for (let x = 2; x <= 20; x++) { setPx(x, 0, 1); setPx(x, 11, 1); }
+      for (let y = 2; y <= 9; y++) { setPx(0, y, 1); setPx(22, y, 1); }
+      setPx(1, 1, 1); setPx(21, 1, 1); setPx(1, 10, 1); setPx(21, 10, 1);
+      for (let y = 4; y <= 7; y++) setPx(24, y, 1);
+      for (let y = 5; y <= 6; y++) setPx(25, y, 1);
+      let fillW = Math.round((percent * 19) / 100);
+      if (percent > 0 && fillW === 0) fillW = 1;
+      for (let y = 2; y <= 9; y++) {
+        for (let x = 2; x < 2 + fillW; x++) setPx(x, y, 1);
+      }
+      let rects = '';
+      for (let y = 0; y < 12; y++) {
+        let x = 0;
+        while (x < 26) {
+          if (grid[y][x] === 1) {
+            const start = x;
+            while (x < 26 && grid[y][x] === 1) x++;
+            rects += `<rect x="${start}" y="${y}" width="${x - start}" height="1"/>`;
+          } else x++;
+        }
+      }
+      return `<svg width="26" height="12" viewBox="0 0 26 12" shape-rendering="crispEdges" fill="var(--epd-ink)" aria-hidden="true">${rects}</svg>`;
+    }
+
+    // =========================================================================
+    // Crisp 1bpp Agent Icons (24x24 & 13x13 mini) — designed for clean PNG->1bpp export
+    // =========================================================================
+    function agentIconSvg(agent, size = 24) {
+      const ink = 'var(--epd-ink)';
+      const paper = 'var(--epd-paper)';
+      if (agent === 'codex') {
+        // Codex: Solid rounded badge with crisp OpenAI-inspired hex knot / code ring
+        return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" aria-hidden="true">
+          <rect x="1" y="1" width="22" height="22" rx="5" fill="${ink}"/>
+          <polygon points="12,4.6 18.2,8.2 18.2,15.8 12,19.4 5.8,15.8 5.8,8.2"
+            fill="none" stroke="${paper}" stroke-width="1.9" stroke-linejoin="round"/>
+          <polygon points="12,8.4 15.1,10.2 15.1,13.8 12,15.6 8.9,13.8 8.9,10.2"
+            fill="none" stroke="${paper}" stroke-width="1.6" stroke-linejoin="round"/>
+          <line x1="12" y1="4.6" x2="12" y2="8.4" stroke="${paper}" stroke-width="1.6"/>
+          <line x1="18.2" y1="15.8" x2="15.1" y2="13.8" stroke="${paper}" stroke-width="1.6"/>
+          <line x1="5.8" y1="15.8" x2="8.9" y2="13.8" stroke="${paper}" stroke-width="1.6"/>
+        </svg>`;
+      }
+      if (agent === 'agy') {
+        // Antigravity: Bold outlined rounded frame with upward antigravity delta/orbit
+        return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" aria-hidden="true">
+          <rect x="1.2" y="1.2" width="21.6" height="21.6" rx="5" fill="${paper}" stroke="${ink}" stroke-width="2"/>
+          <path d="M6.2 18.2 L12 5.2 L17.8 18.2" fill="none" stroke="${ink}" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M8.5 14.5 Q12 11.4 15.5 14.5" fill="none" stroke="${ink}" stroke-width="2" stroke-linecap="round"/>
+          <circle cx="12" cy="17.8" r="1.5" fill="${ink}"/>
+        </svg>`;
+      }
+      if (agent === 'zcode') {
+        // ZCode: Diagonal chamfered square / chip frame with bold geometric Z
+        return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" aria-hidden="true">
+          <polygon points="5,1.5 22.5,1.5 22.5,19 19,22.5 1.5,22.5 1.5,5"
+            fill="${ink}"/>
+          <path d="M7 7.5 H17 L7 16.5 H17" fill="none" stroke="${paper}" stroke-width="2.6" stroke-linecap="square" stroke-linejoin="miter"/>
+        </svg>`;
+      }
+      // Fallback generic agent icon
+      return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" aria-hidden="true">
+        <rect x="1.5" y="1.5" width="21" height="21" rx="5" fill="none" stroke="${ink}" stroke-width="2"/>
+        <circle cx="9" cy="12" r="2" fill="${ink}"/>
+        <circle cx="15" cy="12" r="2" fill="${ink}"/>
+      </svg>`;
+    }
+
+    function statusGlyphSvg(status, inverted) {
+      const c = inverted ? 'var(--epd-paper)' : 'var(--epd-ink)';
+      if (status === 'approval') {
+        // Shield / lock exclamation
+        return `<svg width="10" height="10" viewBox="0 0 12 12" aria-hidden="true">
+          <rect x="2.2" y="5.4" width="7.6" height="5.4" rx="1.2" fill="none" stroke="${c}" stroke-width="1.5"/>
+          <path d="M4 5.4 V3.8 a2 2 0 0 1 4 0 V5.4" fill="none" stroke="${c}" stroke-width="1.5"/>
+        </svg>`;
+      }
+      if (status === 'confirm') {
+        // Question mark
+        return `<svg width="10" height="10" viewBox="0 0 12 12" aria-hidden="true">
+          <path d="M4 4.2 a2.2 2.2 0 1 1 3.4 1.8 C6.4 6.6 6 7 6 7.9" fill="none" stroke="${c}" stroke-width="1.7" stroke-linecap="round"/>
+          <circle cx="6" cy="10.1" r="1" fill="${c}"/>
+        </svg>`;
+      }
+      if (status === 'error') {
+        // Cross / alert
+        return `<svg width="10" height="10" viewBox="0 0 12 12" aria-hidden="true">
+          <line x1="2.8" y1="2.8" x2="9.2" y2="9.2" stroke="${c}" stroke-width="1.8" stroke-linecap="round"/>
+          <line x1="9.2" y1="2.8" x2="2.8" y2="9.2" stroke="${c}" stroke-width="1.8" stroke-linecap="round"/>
+        </svg>`;
+      }
+      if (status === 'running') {
+        // Play triangle
+        return `<svg width="9" height="9" viewBox="0 0 10 10" aria-hidden="true">
+          <polygon points="2.2,1.6 8.6,5 2.2,8.4" fill="${c}"/>
+        </svg>`;
+      }
+      // done checkmark
+      return `<svg width="10" height="10" viewBox="0 0 12 12" aria-hidden="true">
+        <path d="M2.4 6.2 L5 8.8 L9.8 3.4" fill="none" stroke="${c}" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>`;
+    }
+
+    // =========================================================================
+    // Status Definitions & Presets
+    // =========================================================================
+    const AGENT_META = {
+      codex: { label: 'Codex', short: 'Codex' },
+      agy:   { label: 'Antigravity', short: 'AGY' },
+      zcode: { label: 'ZCode', short: 'ZCode' },
+    };
+
+    const STATUS_META = {
+      approval: { label: '待审批', priority: 0, style: 'filled', rowClass: 'urgent-approval', needsAction: true, ticking: true },
+      confirm:  { label: '待确认', priority: 1, style: 'filled', rowClass: 'urgent-confirm',  needsAction: true, ticking: true },
+      error:    { label: '异常中断', priority: 2, style: 'filled', rowClass: 'urgent-error',   needsAction: true, ticking: false },
+      running:  { label: '执行中', priority: 3, style: 'outline', rowClass: '',               needsAction: false, ticking: true },
+      done:     { label: '已完成', priority: 4, style: 'dashed',  rowClass: '',               needsAction: false, ticking: false },
+    };
+
+    const PRESETS = {
+      paged: {
+        hub: 'online',
+        tasks: [
+          { id: 1,  agent: 'codex', title: '重构全链路多通道蓝牙 BLE GATT 分包重传与断线自动恢复状态机', status: 'approval', detail: '等待审批: git push --force-with-lease origin feat/ble-chunk-retransmit-v2', elapsedSec: 258 },
+          { id: 2,  agent: 'agy',   title: '设计 Agent 任务看板桌面原型与 1bpp 图标规范',                 status: 'confirm',  detail: 'LLM 提问待确认: 是否在超过 12 条任务时自动清理已完成项并重算分页？',         elapsedSec: 112 },
+          { id: 3,  agent: 'codex', title: '补充 n4p 插件 CRC32 单元测试与边界用例验证',                 status: 'error',    detail: '网络异常中断: upstream API gateway connection reset by peer (502)',          elapsedSec: 94 },
+          { id: 4,  agent: 'zcode', title: '重构 cli stream WebSocket 心跳与退避重连',                    status: 'running',  detail: '正在运行 cargo test --release -- --nocapture',                               elapsedSec: 485 },
+          { id: 5,  agent: 'codex', title: 'Worktree #2 固件 OTA 分区表签名校验',                         status: 'running',  detail: '分析 firmware/partitions.csv 校验逻辑',                                      elapsedSec: 340 },
+          { id: 6,  agent: 'agy',   title: '实现 desktop.push_data RPC 接口',                             status: 'running',  detail: '编辑 firmware/components/note4_cli/note4_cli_rpc.cc',                        elapsedSec: 215 },
+          { id: 7,  agent: 'zcode', title: '新增 HTTP SSE 断线退避重试机制',                              status: 'running',  detail: '编写 transport/wifi.rs 单元测试',                                            elapsedSec: 162 },
+          { id: 8,  agent: 'codex', title: '排查 Mac mDNS 偶发发现延迟',                                  status: 'running',  detail: '检查 _codebuddy._tcp.local. 广播 TTL',                                       elapsedSec: 78 },
+          { id: 9,  agent: 'agy',   title: '优化 24x24 1bpp Agent 图标像素',                              status: 'done',     detail: '已输出 codex/agy/zcode PNG 资产',                                            elapsedSec: 134 },
+          { id: 10, agent: 'zcode', title: '更新 README_zh 按键操作说明',                                 status: 'done',     detail: '已完成 2 处文档同步',                                                        elapsedSec: 52 },
+        ]
+      },
+      mixed: {
+        hub: 'online',
+        tasks: [
+          { id: 1, agent: 'codex', title: '修复 BLE GATT 分包丢帧问题', status: 'approval', detail: '等待审批: git push origin feat/ble', elapsedSec: 258 },
+          { id: 2, agent: 'agy',   title: '设计 Agent 任务看板桌面原型', status: 'confirm',  detail: 'LLM 提问待确认: 选择图标样式', elapsedSec: 112 },
+          { id: 3, agent: 'zcode', title: '重构 cli stream WebSocket 重连', status: 'running',  detail: '正在运行 cargo test --release', elapsedSec: 485 },
+          { id: 4, agent: 'codex', title: '补充 n4p 插件 CRC32 单元测试', status: 'error',    detail: '网络超时: API connection reset', elapsedSec: 94 },
+        ]
+      },
+      running: {
+        hub: 'online',
+        tasks: [
+          { id: 1, agent: 'codex', title: '优化墨水屏局刷残影消除参数', status: 'running', detail: '编辑 firmware/zectrix_epd.cc', elapsedSec: 340 },
+          { id: 2, agent: 'agy',   title: '编写 agent init --codex 命令', status: 'running', detail: '分析 ~/.codex/hooks.json 合并策略', elapsedSec: 185 },
+          { id: 3, agent: 'zcode', title: '更新 README_zh 与 CLI 文档', status: 'running', detail: '正在校验命令示例一致性', elapsedSec: 64 },
+        ]
+      },
+      empty: {
+        hub: 'online',
+        tasks: []
+      },
+      offline: {
+        hub: 'offline',
+        tasks: []
+      }
+    };
+
+    const PAGE_SIZE = 4;
+
+    const state = {
+      scale: 2,
+      mode: 'paper',
+      showZones: false,
+      liveTick: true,
+      autoSort: true,
+      hub: 'online',
+      clock: '22:45',
+      cli: 'connected',
+      wifi: 'strong',
+      ble: 'connected',
+      bat: 86,
+      page: 0,
+      nextId: 20,
+      tasks: structuredClone(PRESETS.paged.tasks),
+    };
+
+    function formatElapsed(sec) {
+      const s = Math.max(0, Math.floor(sec));
+      const h = Math.floor(s / 3600);
+      const m = Math.floor((s % 3600) / 60);
+      const r = s % 60;
+      const pad = n => String(n).padStart(2, '0');
+      if (h > 0) return `${h}:${pad(m)}:${pad(r)}`;
+      return `${pad(m)}:${pad(r)}`;
+    }
+
+    function escapeHtml(str) {
+      return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    function getOrderedTasks() {
+      const list = [...state.tasks];
+      if (state.autoSort) {
+        list.sort((a, b) => {
+          const pa = STATUS_META[a.status].priority;
+          const pb = STATUS_META[b.status].priority;
+          if (pa !== pb) return pa - pb;
+          return b.elapsedSec - a.elapsedSec;
+        });
+      }
+      return list;
+    }
+
+    function renderStatusBar() {
+      const cliSlot = document.getElementById('cliSlot');
+      cliSlot.style.display = state.cli === 'connected' ? 'inline-flex' : 'none';
+      cliSlot.innerHTML = state.cli === 'connected' ? cliBadgeSvg() : '';
+
+      const bleSlot = document.getElementById('bleSlot');
+      if (state.ble === 'hidden') {
+        bleSlot.style.display = 'none';
+      } else {
+        bleSlot.style.display = 'inline-flex';
+        bleSlot.innerHTML = maskToCrispSvg(BLE_PILL[state.ble], BLE_PILL.w, BLE_PILL.h);
+      }
+
+      document.getElementById('wifiSlot').innerHTML = maskToCrispSvg(
+        WIFI_SIGNAL_BARS[state.wifi], WIFI_SIGNAL_BARS.w, WIFI_SIGNAL_BARS.h
+      );
+      document.getElementById('sbPctText').textContent = `${state.bat}%`;
+      document.getElementById('batSlot').innerHTML = batteryCrispSvg(state.bat);
+    }
+
+    function renderScreen() {
+      renderStatusBar();
+
+      const ordered = getOrderedTasks();
+      const pageCount = Math.max(1, Math.ceil(ordered.length / PAGE_SIZE));
+      if (state.page >= pageCount) state.page = pageCount - 1;
+      if (state.page < 0) state.page = 0;
+      const startIdx = state.page * PAGE_SIZE;
+      const visible = ordered.slice(startIdx, startIdx + PAGE_SIZE);
+
+      const urgentCount = ordered.filter(t => STATUS_META[t.status].needsAction).length;
+      const runningCount = ordered.filter(t => t.status === 'running').length;
+
+      // Summary pill
+      let summaryPillHtml = '';
+      let summaryMetaText = '';
+      if (state.hub === 'offline') {
+        summaryPillHtml = `<span class="summary-pill normal">未连接 HUB</span>`;
+        summaryMetaText = `需运行 CLI 启动聚合服务`;
+      } else if (urgentCount > 0) {
+        summaryPillHtml = `<span class="summary-pill urgent">! 需处理 ${urgentCount}</span>`;
+        summaryMetaText = runningCount > 0
+          ? `执行中 ${runningCount} · 共 ${ordered.length} 任务`
+          : `共 ${ordered.length} 项任务`;
+      } else if (runningCount > 0) {
+        summaryPillHtml = `<span class="summary-pill normal">执行中 ${runningCount}</span>`;
+        summaryMetaText = `全部运行正常`;
+      } else if (ordered.length > 0) {
+        summaryPillHtml = `<span class="summary-pill normal">已完成 ${ordered.length}</span>`;
+        summaryMetaText = `暂无待处理项`;
+      } else {
+        summaryPillHtml = `<span class="summary-pill normal">空闲监听中</span>`;
+        summaryMetaText = `等待 Agent 任务事件`;
+      }
+
+      // Middle list or empty state
+      let bodyHtml = '';
+      if (state.hub === 'offline') {
+        bodyHtml = `
+          <div class="empty-state">
+            <div class="empty-icons">
+              ${agentIconSvg('codex', 24)}
+              ${agentIconSvg('agy', 24)}
+              ${agentIconSvg('zcode', 24)}
+            </div>
+            <div class="empty-title">本地 Agent 聚合服务未开启</div>
+            <div class="empty-sub">在电脑终端运行以下指令即可实时接收任务状态</div>
+            <div class="empty-cmd">code-buddy agent serve</div>
+          </div>
+        `;
+      } else if (visible.length === 0) {
+        bodyHtml = `
+          <div class="empty-state">
+            <div class="empty-icons">
+              ${agentIconSvg('codex', 24)}
+              ${agentIconSvg('agy', 24)}
+              ${agentIconSvg('zcode', 24)}
+            </div>
+            <div class="empty-title">当前无活跃 Agent 任务</div>
+            <div class="empty-sub">已接入 Codex · Antigravity · ZCode<br/>任一任务启动、待确认或待审批时将即时刷新</div>
+          </div>
+        `;
+      } else {
+        bodyHtml = `<div class="task-list">` + visible.map(t => {
+          const sm = STATUS_META[t.status];
+          const am = AGENT_META[t.agent] || { short: t.agent };
+          const inverted = sm.style === 'filled';
+          const detailLine = t.detail
+            ? `${am.short} · ${t.detail}`
+            : `${am.short}`;
+          return `
+            <div class="task-row ${sm.rowClass}">
+              <div class="agent-icon-box">${agentIconSvg(t.agent, 24)}</div>
+              <div class="task-body">
+                <div class="task-top-line">
+                  <div class="task-title">${escapeHtml(t.title)}</div>
+                  <span class="status-badge ${sm.style}">
+                    ${statusGlyphSvg(t.status, inverted)}
+                    <span>${sm.label}</span>
+                  </span>
+                </div>
+                <div class="task-sub-line">
+                  <div class="task-detail">${escapeHtml(detailLine)}</div>
+                  <div class="task-elapsed">${formatElapsed(t.elapsedSec)}</div>
+                </div>
+              </div>
+            </div>
+          `;
+        }).join('') + `</div>`;
+      }
+
+      // Footer breakdown by agent
+      const counts = { codex: 0, agy: 0, zcode: 0 };
+      ordered.forEach(t => { if (counts[t.agent] !== undefined) counts[t.agent]++; });
+
+      let footerLeftHtml = '';
+      if (state.hub === 'offline') {
+        footerLeftHtml = `<span class="footer-agent-chip">支持: Codex / AGY / ZCode</span>`;
+      } else if (ordered.length === 0) {
+        footerLeftHtml = `<span class="footer-agent-chip">Hooks 就绪 · 按需推送</span>`;
+      } else {
+        footerLeftHtml = ['codex', 'agy', 'zcode']
+          .filter(k => counts[k] > 0)
+          .map(k => `<span class="footer-agent-chip">${agentIconSvg(k, 13)}<span>${AGENT_META[k].short} ${counts[k]}</span></span>`)
+          .join('');
+      }
+
+      let footerRightHtml = '';
+      if (state.hub === 'offline') {
+        footerRightHtml = '<span>离线待命</span>';
+      } else if (pageCount > 1) {
+        footerRightHtml = `<span>↑↓翻页</span><span class="page-badge">${state.page + 1}/${pageCount}</span>`;
+      } else if (urgentCount > 0) {
+        footerRightHtml = `<span>请回桌面处理 ${urgentCount} 项</span>`;
+      } else if (runningCount > 0) {
+        footerRightHtml = `<span>自动监控中</span>`;
+      } else {
+        footerRightHtml = `<span>全部就绪</span>`;
+      }
+
+      document.getElementById('desktopBody').innerHTML = `
+        <div class="agent-board">
+          <div class="summary-strip">
+            <div class="summary-left">
+              ${summaryPillHtml}
+              <span class="summary-meta">${escapeHtml(summaryMetaText)}</span>
+            </div>
+            <div class="summary-right">
+              <span class="hub-tag">
+                <span class="hub-dot ${state.hub === 'online' ? 'online' : ''}"></span>
+                <span>HUB</span>
+              </span>
+              <span class="summary-clock">${escapeHtml(state.clock)}</span>
+            </div>
+          </div>
+          ${bodyHtml}
+          <div class="footer-strip">
+            <div class="footer-agents">${footerLeftHtml}</div>
+            <div class="footer-right">${footerRightHtml}</div>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderEditors() {
+      const container = document.getElementById('taskEditorList');
+      if (state.tasks.length === 0) {
+        container.innerHTML = `<div style="font-size:11px;color:var(--text-muted);padding:4px 0;">当前没有任务，可点击右上角「+ 添加任务」或切换场景预设。</div>`;
+        return;
+      }
+
+      container.innerHTML = state.tasks.map((t, idx) => `
+        <div class="task-editor-card" data-idx="${idx}">
+          <div class="task-editor-head">
+            <select class="ed-agent" style="width:110px">
+              <option value="codex" ${t.agent === 'codex' ? 'selected' : ''}>Codex</option>
+              <option value="agy" ${t.agent === 'agy' ? 'selected' : ''}>Antigravity</option>
+              <option value="zcode" ${t.agent === 'zcode' ? 'selected' : ''}>ZCode</option>
+            </select>
+            <select class="ed-status" style="width:110px">
+              <option value="approval" ${t.status === 'approval' ? 'selected' : ''}>待审批</option>
+              <option value="confirm" ${t.status === 'confirm' ? 'selected' : ''}>待确认</option>
+              <option value="error" ${t.status === 'error' ? 'selected' : ''}>异常中断</option>
+              <option value="running" ${t.status === 'running' ? 'selected' : ''}>执行中</option>
+              <option value="done" ${t.status === 'done' ? 'selected' : ''}>已完成</option>
+            </select>
+            <input type="number" class="ed-sec" value="${t.elapsedSec}" min="0" max="86400" style="width:66px" title="已执行秒数" />
+            <button class="btn-mini danger ed-del" title="删除">删</button>
+          </div>
+          <input type="text" class="ed-title" value="${escapeHtml(t.title)}" placeholder="任务名称" />
+          <input type="text" class="ed-detail" value="${escapeHtml(t.detail)}" placeholder="状态详情 / 当前动作" />
+        </div>
+      `).join('');
+
+      container.querySelectorAll('.task-editor-card').forEach(card => {
+        const idx = parseInt(card.dataset.idx, 10);
+        card.querySelector('.ed-agent').addEventListener('change', e => {
+          state.tasks[idx].agent = e.target.value;
+          renderScreen();
+        });
+        card.querySelector('.ed-status').addEventListener('change', e => {
+          state.tasks[idx].status = e.target.value;
+          renderScreen();
+        });
+        card.querySelector('.ed-sec').addEventListener('input', e => {
+          state.tasks[idx].elapsedSec = parseInt(e.target.value || '0', 10);
+          renderScreen();
+        });
+        card.querySelector('.ed-title').addEventListener('input', e => {
+          state.tasks[idx].title = e.target.value;
+          renderScreen();
+        });
+        card.querySelector('.ed-detail').addEventListener('input', e => {
+          state.tasks[idx].detail = e.target.value;
+          renderScreen();
+        });
+        card.querySelector('.ed-del').addEventListener('click', () => {
+          state.tasks.splice(idx, 1);
+          renderEditors();
+          renderScreen();
+        });
+      });
+    }
+
+    // Toolbar controls
+    document.querySelectorAll('#scaleSwitch .seg-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('#scaleSwitch .seg-btn').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        state.scale = parseFloat(btn.dataset.scale);
+        document.documentElement.style.setProperty('--scale', state.scale);
+      });
+    });
+
+    document.querySelectorAll('#modeSwitch .seg-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('#modeSwitch .seg-btn').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        state.mode = btn.dataset.mode;
+        document.getElementById('epdScreen').classList.toggle('mode-1bpp', state.mode === '1bpp');
+        renderScreen();
+      });
+    });
+
+    document.getElementById('toggleZones').addEventListener('click', e => {
+      state.showZones = !state.showZones;
+      e.target.classList.toggle('active', state.showZones);
+      document.getElementById('zoneOverlay').classList.toggle('visible', state.showZones);
+    });
+
+    function stepPage(delta) {
+      const pageCount = Math.max(1, Math.ceil(state.tasks.length / PAGE_SIZE));
+      if (pageCount <= 1) return;
+      state.page = (state.page + delta + pageCount) % pageCount;
+      renderScreen();
+    }
+
+    function clearDoneTasks() {
+      const before = state.tasks.length;
+      state.tasks = state.tasks.filter(t => t.status !== 'done');
+      if (state.tasks.length !== before) {
+        const pageCount = Math.max(1, Math.ceil(state.tasks.length / PAGE_SIZE));
+        if (state.page >= pageCount) state.page = pageCount - 1;
+        renderEditors();
+        renderScreen();
+      }
+    }
+
+    document.getElementById('btnPagePrev').addEventListener('click', () => stepPage(-1));
+    document.getElementById('btnPageNext').addEventListener('click', () => stepPage(1));
+    document.getElementById('btnClearDone').addEventListener('click', () => clearDoneTasks());
+    window.addEventListener('keydown', e => {
+      if (['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement?.tagName)) return;
+      if (e.key === 'ArrowUp') { e.preventDefault(); stepPage(-1); }
+      if (e.key === 'ArrowDown') { e.preventDefault(); stepPage(1); }
+    });
+
+    // Presets
+    document.querySelectorAll('#presetList .chip').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('#presetList .chip').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        const p = PRESETS[btn.dataset.preset];
+        state.hub = p.hub;
+        state.page = 0;
+        state.tasks = structuredClone(p.tasks);
+        document.getElementById('hubSelect').value = state.hub;
+        renderEditors();
+        renderScreen();
+      });
+    });
+
+    document.getElementById('addTaskBtn').addEventListener('click', () => {
+      const agents = ['codex', 'agy', 'zcode'];
+      const agent = agents[state.tasks.length % agents.length];
+      state.hub = 'online';
+      document.getElementById('hubSelect').value = 'online';
+      state.tasks.push({
+        id: state.nextId++,
+        agent,
+        title: `新后台任务 #${state.tasks.length + 1}`,
+        status: 'running',
+        detail: '正在分析项目代码',
+        elapsedSec: 5,
+      });
+      // Mirror firmware/CLI behavior: auto-clear completed tasks when exceeding 12
+      if (state.tasks.length > 12) {
+        state.tasks = state.tasks.filter(t => t.status !== 'done');
+      }
+      renderEditors();
+      renderScreen();
+    });
+
+    document.getElementById('liveTickToggle').addEventListener('change', e => {
+      state.liveTick = e.target.checked;
+    });
+    document.getElementById('autoSortToggle').addEventListener('change', e => {
+      state.autoSort = e.target.checked;
+      renderScreen();
+    });
+
+    document.getElementById('hubSelect').addEventListener('change', e => {
+      state.hub = e.target.value;
+      renderScreen();
+    });
+    document.getElementById('clockInput').addEventListener('input', e => {
+      state.clock = e.target.value;
+      renderScreen();
+    });
+    document.getElementById('cliSelect').addEventListener('change', e => {
+      state.cli = e.target.value;
+      renderScreen();
+    });
+    document.getElementById('wifiSelect').addEventListener('change', e => {
+      state.wifi = e.target.value;
+      renderScreen();
+    });
+    document.getElementById('bleSelect').addEventListener('change', e => {
+      state.ble = e.target.value;
+      renderScreen();
+    });
+
+    setInterval(() => {
+      if (!state.liveTick || state.hub !== 'online') return;
+      let changed = false;
+      state.tasks.forEach(t => {
+        if (STATUS_META[t.status].ticking) {
+          t.elapsedSec += 1;
+          changed = true;
+        }
+      });
+      if (changed) {
+        renderScreen();
+        // Sync numeric inputs without stealing focus
+        const activeEl = document.activeElement;
+        document.querySelectorAll('.task-editor-card').forEach((card, idx) => {
+          const inp = card.querySelector('.ed-sec');
+          if (inp && inp !== activeEl && state.tasks[idx]) {
+            inp.value = state.tasks[idx].elapsedSec;
+          }
+        });
+      }
+    }, 1000);
+
+    renderEditors();
+    renderScreen();
+  </script>
+</body>
+</html>

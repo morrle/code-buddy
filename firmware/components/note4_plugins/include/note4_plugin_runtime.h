@@ -7,6 +7,7 @@
 #include <ctime>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -24,6 +25,13 @@ struct Note4PluginHostContext {
     bool time_valid = false;
     Note4Config config = {};
     ZectrixPowerSnapshot power = {};
+};
+
+struct Note4PluginPushedItem {
+    std::map<std::string, std::string> fields;
+    uint32_t elapsed_sec = 0;
+    bool has_elapsed = false;
+    bool ticking = false;
 };
 
 // Dynamic single-file desktop plugin loaded from a .n4p package.
@@ -59,6 +67,22 @@ public:
     const char* id() const override { return id_.c_str(); }
     const char* status_label() const override { return name_.c_str(); }
     void Render(Note4Canvas& canvas, const Note4Rect& rect) override;
+    bool OnUpDownClick(int delta) override;
+    bool OnOkDoubleClick() override;
+    bool NeedsPeriodicPartialRefresh(int64_t now_us,
+                                     int64_t* out_interval_us) const override;
+
+    // Monotonic counter incremented whenever user clears completed tasks on device.
+    uint32_t ClearDoneGeneration() const;
+
+    // Live CLI data push (variables + paginated item list + local timer baseline).
+    void ApplyPushedData(const std::map<std::string, std::string>& vars,
+                         bool replace_vars,
+                         const std::vector<Note4PluginPushedItem>& items,
+                         bool has_items,
+                         size_t page_size,
+                         uint32_t ttl_sec,
+                         bool reset_page);
 
     // Note4SyncProvider interface
     const char* display_name() const override { return name_.c_str(); }
@@ -98,6 +122,8 @@ private:
     void Reset();
     void ApplyWeatherSnapshotLocked(const Note4WeatherSnapshot& w);
     void ApplyQuoteSnapshotLocked(const Note4QuoteSnapshot& q);
+    bool PruneCompletedItemsLocked(bool record_dismissed);
+    void RebuildAgentSummaryVarsLocked();
     void BuildLiveVarsLocked(std::map<std::string, std::string>* out_vars) const;
     std::string ExpandTemplate(std::string_view tmpl,
                                const std::map<std::string, std::string>& vars) const;
@@ -128,6 +154,15 @@ private:
     std::vector<DataSourceDef> data_sources_;
     std::vector<BundledAsset> assets_;
     std::map<std::string, std::string> vars_;
+    std::map<std::string, std::string> pushed_vars_;
+    std::vector<Note4PluginPushedItem> pushed_items_;
+    std::set<std::string> dismissed_done_ids_;
+    uint32_t clear_done_gen_ = 0;
+    size_t page_size_ = 4;
+    size_t current_page_ = 0;
+    int64_t pushed_at_us_ = 0;
+    uint32_t push_ttl_sec_ = 90;
+    mutable bool expired_rendered_ = false;
     Note4WeatherSnapshot last_weather_ = {};
     Note4PluginHostContext host_ctx_ = {};
 };

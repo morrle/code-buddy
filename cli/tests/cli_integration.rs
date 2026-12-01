@@ -240,6 +240,20 @@ impl DeviceTransport for MockTransport {
         Ok(())
     }
 
+    async fn push_desktop_data(&self, payload: &serde_json::Value) -> Result<serde_json::Value> {
+        let cnt = payload
+            .get("items")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        Ok(serde_json::json!({
+            "ok": true,
+            "slot": 2,
+            "plugin_id": payload.get("plugin_id").and_then(|v| v.as_str()).unwrap_or("desktop2_agent"),
+            "item_count": cnt,
+        }))
+    }
+
     async fn backup_firmware(
         &self,
         _scope: BackupScope,

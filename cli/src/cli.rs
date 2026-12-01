@@ -26,7 +26,9 @@ use crate::protocol::{BackupScope, RefreshTarget, TransportKind, WifiMode};
   code-buddy backup -o ./note4_backup.bin         # 备份当前固件包并生成 SHA-256 校验\n  \
   code-buddy desktop import ./my_desk.n4p -s 2    # 替换已存在的桌面 2（禁止跳号）\n  \
   code-buddy logs -f                              # 类似 tail -f 实时查看固件输出日志\n  \
-  code-buddy stream log /var/log/app.log          # 推送本地日志/HTTP/WS 流到负一屏"
+  code-buddy stream log /var/log/app.log          # 推送本地日志/HTTP/WS 流到负一屏\n  \
+  code-buddy agent init --codex --zcode --agy     # 一键初始化各 Agent 的 hooks 配置\n  \
+  code-buddy agent serve                          # 按需启动本地 Agent 状态聚合服务并推到桌面 2"
 )]
 pub struct Cli {
     #[command(flatten)]
@@ -118,6 +120,9 @@ pub enum Commands {
 
     /// 向固件负一屏推送实时文本流（支持 HTTP / WebSocket / 日志流）
     Stream(StreamArgs),
+
+    /// 管理 Agent（Codex / ZCode / Antigravity）Hooks 配置与本地状态聚合推送服务
+    Agent(AgentArgs),
 
     /// 查看 CLI 版本、构建信息与支持的协议/连接方式
     Version,
@@ -540,4 +545,121 @@ pub enum StreamSource {
 
     /// 清空固件负一屏当前文本流，恢复为硬件资源监控视图
     Clear,
+}
+
+#[derive(Debug, Args)]
+pub struct AgentArgs {
+    #[command(subcommand)]
+    pub command: AgentCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AgentCommand {
+    /// 一键初始化（或卸载/查看）Codex / ZCode / Antigravity 的 Hooks 配置
+    Init(AgentInitArgs),
+
+    /// 启动本机轻量 Agent 状态聚合服务（默认不开启），实时推送多 Agent 任务到桌面 2
+    #[command(alias = "hub")]
+    Serve(AgentServeArgs),
+
+    /// [内部命令] 由各 Agent Hooks 调用，将 stdin 事件快速上报给本地聚合服务
+    #[command(hide = true)]
+    Emit(AgentEmitArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct AgentInitArgs {
+    /// 初始化 OpenAI Codex (Desktop / CLI) 全局 ~/.codex/hooks.json
+    #[arg(long)]
+    pub codex: bool,
+
+    /// 初始化 ZCode CLI 全局 ~/.zcode/cli/config.json 中的 hooks
+    #[arg(long)]
+    pub zcode: bool,
+
+    /// 初始化 Antigravity 全局 ~/.gemini/config/hooks.json
+    #[arg(long, alias = "antigravity")]
+    pub agy: bool,
+
+    /// 同时初始化全部支持的 Agent（Codex + ZCode + Antigravity）
+    #[arg(long)]
+    pub all: bool,
+
+    /// 卸载已写入的 code-buddy Hook 条目（保留用户原有其他 Hook）
+    #[arg(long)]
+    pub remove: bool,
+
+    /// 仅查看当前各 Agent Hook 的初始化状态，不修改任何文件
+    #[arg(long)]
+    pub status: bool,
+
+    /// 本地聚合服务监听地址（写入 Hook 上报目标）
+    #[arg(long, default_value = "127.0.0.1")]
+    pub host: String,
+
+    /// 本地聚合服务监听端口（写入 Hook 上报目标）
+    #[arg(long, default_value_t = 17890)]
+    pub port: u16,
+
+    /// 手动指定 code-buddy 可执行文件路径（默认使用当前 CLI 绝对路径）
+    #[arg(long)]
+    pub bin: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct AgentServeArgs {
+    /// 聚合服务绑定地址（默认仅监听本机回环）
+    #[arg(long, default_value = "127.0.0.1")]
+    pub host: String,
+
+    /// 聚合服务 HTTP/WebSocket 监听端口
+    #[arg(long, default_value_t = 17890)]
+    pub port: u16,
+
+    /// 目标桌面插件 ID（默认 desktop2_agent）
+    #[arg(long, default_value = "desktop2_agent")]
+    pub plugin_id: String,
+
+    /// 可选：按 1-based 桌面槽位号推送（当设备未匹配 plugin_id 时兜底）
+    #[arg(short = 's', long)]
+    pub slot: Option<usize>,
+
+    /// 向设备发送心跳校准的间隔秒数（用于保持设备本地 15s 计时校准与 HUB 在线态）
+    #[arg(long, default_value_t = 45)]
+    pub heartbeat: u64,
+
+    /// 「已完成」任务在看板上的保留秒数，超时自动归档移除
+    #[arg(long, default_value_t = 180)]
+    pub done_ttl: u64,
+
+    /// 仅运行本地 HTTP/WS 聚合服务，不主动推送到硬件设备（适合调试或配合 stream ws）
+    #[arg(long)]
+    pub no_device: bool,
+
+    /// 启动时预置 10 条多状态示例任务（3 页），便于直接验证设备翻页与本地计时
+    #[arg(long)]
+    pub demo: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct AgentEmitArgs {
+    /// 来源 Agent 标识（codex / zcode / agy）
+    #[arg(long)]
+    pub agent: String,
+
+    /// Hook 事件名称（如 PermissionRequest / PreToolUse / Stop）
+    #[arg(long)]
+    pub event: String,
+
+    /// 本地聚合服务地址
+    #[arg(long, default_value = "127.0.0.1")]
+    pub host: String,
+
+    /// 本地聚合服务端口
+    #[arg(long, default_value_t = 17890)]
+    pub port: u16,
+
+    /// 可选：退出前向 stdout 打印指定 JSON（如 Antigravity 要求的 {} 或 {"decision":"allow"}）
+    #[arg(long)]
+    pub stdout_json: Option<String>,
 }

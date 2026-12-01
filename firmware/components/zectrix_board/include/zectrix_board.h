@@ -20,11 +20,13 @@ enum class ZectrixButton : uint8_t {
     kUp = 0,
     kDown,
     kOk,
+    kUpDown,  // Simultaneous UP + DOWN combo (3s long-press shutdown)
 };
 
 enum class ZectrixButtonAction : uint8_t {
     kClick = 0,
     kLongPress,
+    kDoubleClick,
 };
 
 struct ZectrixButtonEvent {
@@ -63,8 +65,11 @@ private:
         int sampled_level = 1;
         TickType_t sampled_at = 0;
         TickType_t pressed_at = 0;
+        TickType_t pending_click_at = 0;
         bool armed = false;
         bool long_sent = false;
+        bool combo_consumed = false;
+        bool pending_click = false;
     };
 
     static void ButtonIsrHandler(void* arg);

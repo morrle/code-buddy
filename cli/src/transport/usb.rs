@@ -418,6 +418,10 @@ impl DeviceTransport for UsbTransport {
         Ok(())
     }
 
+    async fn push_desktop_data(&self, payload: &serde_json::Value) -> Result<serde_json::Value> {
+        self.rpc_call("desktop.push_data", payload.clone()).await
+    }
+
     async fn backup_firmware(
         &self,
         scope: BackupScope,

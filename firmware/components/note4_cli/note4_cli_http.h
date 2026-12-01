@@ -29,6 +29,7 @@ private:
     static esp_err_t HandleInfoGet(httpd_req_t* req);
     static esp_err_t HandleDesktopsGet(httpd_req_t* req);
     static esp_err_t HandleDesktopsPost(httpd_req_t* req);
+    static esp_err_t HandleDesktopsDataPost(httpd_req_t* req);
     static esp_err_t HandleDesktopsDelete(httpd_req_t* req);
     static esp_err_t HandleFirmwareBackupGet(httpd_req_t* req);
     static esp_err_t HandleLogsWs(httpd_req_t* req);

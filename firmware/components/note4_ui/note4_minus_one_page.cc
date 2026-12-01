@@ -177,7 +177,7 @@ void Note4MinusOnePage::RenderMonitorMode(Note4Canvas& canvas,
     // Footer hint
     canvas.HLine(0, kFooterTop, Note4Canvas::kWidth, true);
     canvas.TextUtf8Centered(Note4Canvas::kWidth / 2, kFooterTop + 6,
-                            "等待 CLI 文本流输入   下键: 返回桌面 1",
+                            "等待 CLI 文本流输入   长按下键: 返回桌面 1",
                             Note4FontZh12(), true);
 }
 
@@ -221,6 +221,6 @@ void Note4MinusOnePage::RenderStreamMode(Note4Canvas& canvas,
     // Footer hint
     canvas.HLine(0, kFooterTop, Note4Canvas::kWidth, true);
     canvas.TextUtf8Centered(Note4Canvas::kWidth / 2, kFooterTop + 6,
-                            "OK: 清空流并返回监控   下键: 返回桌面 1",
+                            "OK: 清空流并返回监控   长按下键: 返回桌面 1",
                             Note4FontZh12(), true);
 }

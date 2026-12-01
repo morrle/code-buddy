@@ -31,6 +31,7 @@ async fn run() -> Result<()> {
         Commands::Desktop(args) => commands::desktop::run_desktop(args, &cli.global).await,
         Commands::Logs(args) => commands::logs::run_logs(args, &cli.global).await,
         Commands::Stream(args) => commands::stream::run_stream(args, &cli.global).await,
+        Commands::Agent(args) => commands::agent::run_agent(args, &cli.global).await,
         Commands::Version => {
             commands::version::run_version(&cli.global);
             Ok(())

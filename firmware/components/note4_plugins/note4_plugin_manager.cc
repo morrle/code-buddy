@@ -483,6 +483,20 @@ std::shared_ptr<Note4DesktopPlugin> Note4PluginManager::At(size_t index) const {
     return (index < slots_.size()) ? slots_[index] : nullptr;
 }
 
+std::shared_ptr<Note4DesktopPlugin> Note4PluginManager::FindById(
+    const std::string& id) const {
+    if (id.empty()) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const auto& p : slots_) {
+        if (p != nullptr && p->id() != nullptr && id == p->id()) {
+            return p;
+        }
+    }
+    return nullptr;
+}
+
 std::vector<Note4PluginSlotInfo> Note4PluginManager::ListSlots() const {
     std::lock_guard<std::mutex> lock(mutex_);
     std::vector<Note4PluginSlotInfo> list;

@@ -39,7 +39,7 @@ const char* MapErrorCodeToHttpStatus(const std::string& code) {
         code == "INVALID_SCOPE" || code == "PLUGIN_INSTALL_FAILED") {
         return "400 Bad Request";
     }
-    if (code == "PARTITION_NOT_FOUND") {
+    if (code == "PARTITION_NOT_FOUND" || code == "PLUGIN_NOT_FOUND") {
         return "404 Not Found";
     }
     if (code == "NOT_READY") {
@@ -170,6 +170,7 @@ esp_err_t Note4CliHttp::Start(uint16_t port) {
     reg("/api/v1/session", HTTP_POST, HandleSessionPost);
     reg("/api/v1/info", HTTP_GET, HandleInfoGet);
     reg("/api/v1/desktops", HTTP_GET, HandleDesktopsGet);
+    reg("/api/v1/desktops/data", HTTP_POST, HandleDesktopsDataPost);
     reg("/api/v1/desktops", HTTP_POST, HandleDesktopsPost);
     reg("/api/v1/desktops/*", HTTP_DELETE, HandleDesktopsDelete);
     reg("/api/v1/firmware/backup", HTTP_GET, HandleFirmwareBackupGet);
@@ -384,6 +385,10 @@ esp_err_t Note4CliHttp::HandleInfoGet(httpd_req_t* req) {
 
 esp_err_t Note4CliHttp::HandleDesktopsGet(httpd_req_t* req) {
     return DispatchSimpleGetOrDelete(req, "desktop.list");
+}
+
+esp_err_t Note4CliHttp::HandleDesktopsDataPost(httpd_req_t* req) {
+    return DispatchJsonPost(req, "desktop.push_data");
 }
 
 esp_err_t Note4CliHttp::HandleDesktopsPost(httpd_req_t* req) {

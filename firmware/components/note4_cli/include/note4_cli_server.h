@@ -63,6 +63,7 @@ struct Note4CliHostCallbacks {
     std::function<void(uint32_t delay_ms)> request_shutdown;
     std::function<void(BleIconState state)> on_ble_state_changed;
     std::function<void()> on_cli_session_changed;
+    std::function<void(size_t slot_index)> on_plugin_data_updated;
 };
 
 class Note4CliLogHub;

@@ -111,6 +111,80 @@ void SetError(std::string* out, const char* msg) {
     }
 }
 
+int64_t NowMonotonicUs() {
+#ifdef NOTE4_PLUGIN_HOST_BUILD
+    return 0;
+#else
+    return esp_timer_get_time();
+#endif
+}
+
+std::string FormatElapsedMmSs(uint64_t sec) {
+    char buf[24] = {};
+    const uint64_t h = sec / 3600ULL;
+    const uint64_t m = (sec % 3600ULL) / 60ULL;
+    const uint64_t s = sec % 60ULL;
+    if (h > 0) {
+        std::snprintf(buf, sizeof(buf), "%llu:%02llu:%02llu",
+                      static_cast<unsigned long long>(h),
+                      static_cast<unsigned long long>(m),
+                      static_cast<unsigned long long>(s));
+    } else {
+        std::snprintf(buf, sizeof(buf), "%02llu:%02llu",
+                      static_cast<unsigned long long>(m),
+                      static_cast<unsigned long long>(s));
+    }
+    return buf;
+}
+
+std::string TruncateUtf8ToWidth(const Note4Canvas& canvas,
+                                const std::string& input,
+                                const Note4BitmapFont& font,
+                                int max_w, int spacing) {
+    if (max_w <= 0 ||
+        canvas.MeasureUtf8(input.c_str(), font, spacing) <= max_w) {
+        return input;
+    }
+    const char* kEllipsis = "...";
+    const int ell_w = canvas.MeasureUtf8(kEllipsis, font, spacing);
+    const int budget = std::max(0, max_w - ell_w);
+
+    size_t pos = 0;
+    size_t last_fit = 0;
+    int width = 0;
+    while (pos < input.size()) {
+        const unsigned char c0 = static_cast<unsigned char>(input[pos]);
+        size_t len = 1;
+        uint32_t cp = '?';
+        if ((c0 & 0x80U) == 0) {
+            cp = c0;
+        } else if ((c0 & 0xE0U) == 0xC0U && pos + 1 < input.size()) {
+            len = 2;
+            cp = ((c0 & 0x1FU) << 6) |
+                 (static_cast<unsigned char>(input[pos + 1]) & 0x3FU);
+        } else if ((c0 & 0xF0U) == 0xE0U && pos + 2 < input.size()) {
+            len = 3;
+            cp = ((c0 & 0x0FU) << 12) |
+                 ((static_cast<unsigned char>(input[pos + 1]) & 0x3FU) << 6) |
+                 (static_cast<unsigned char>(input[pos + 2]) & 0x3FU);
+        } else if ((c0 & 0xF8U) == 0xF0U && pos + 3 < input.size()) {
+            len = 4;
+            cp = ((c0 & 0x07U) << 18) |
+                 ((static_cast<unsigned char>(input[pos + 1]) & 0x3FU) << 12) |
+                 ((static_cast<unsigned char>(input[pos + 2]) & 0x3FU) << 6) |
+                 (static_cast<unsigned char>(input[pos + 3]) & 0x3FU);
+        }
+        const int adv = canvas.MeasureCodepoint(cp, font) + spacing;
+        if (width + adv > budget) {
+            break;
+        }
+        width += adv;
+        pos += len;
+        last_fit = pos;
+    }
+    return input.substr(0, last_fit) + kEllipsis;
+}
+
 #ifndef NOTE4_PLUGIN_HOST_BUILD
 const cJSON* ResolveJsonPath(const cJSON* root, const std::string& path) {
     const cJSON* cur = root;
@@ -158,6 +232,15 @@ void Note4DesktopPlugin::Reset() {
     data_sources_.clear();
     assets_.clear();
     vars_.clear();
+    pushed_vars_.clear();
+    pushed_items_.clear();
+    dismissed_done_ids_.clear();
+    clear_done_gen_ = 0;
+    page_size_ = 4;
+    current_page_ = 0;
+    pushed_at_us_ = 0;
+    push_ttl_sec_ = 90;
+    expired_rendered_ = false;
     last_weather_ = {};
 }
 
@@ -353,6 +436,253 @@ void Note4DesktopPlugin::SetHostContext(const Note4PluginHostContext& ctx) {
     host_ctx_ = ctx;
 }
 
+namespace {
+
+std::string ItemIdentityKey(const Note4PluginPushedItem& item) {
+    auto id_it = item.fields.find("id");
+    if (id_it != item.fields.end() && !id_it->second.empty()) {
+        return id_it->second;
+    }
+    std::string key;
+    auto a_it = item.fields.find("agent");
+    if (a_it != item.fields.end()) key += a_it->second;
+    key.push_back(':');
+    auto t_it = item.fields.find("title");
+    if (t_it != item.fields.end()) key += t_it->second;
+    return key;
+}
+
+bool IsCompletedItem(const Note4PluginPushedItem& item) {
+    auto it = item.fields.find("status");
+    return it != item.fields.end() && it->second == "done";
+}
+
+}  // namespace
+
+bool Note4DesktopPlugin::PruneCompletedItemsLocked(bool record_dismissed) {
+    const size_t before = pushed_items_.size();
+    auto it = std::remove_if(
+        pushed_items_.begin(), pushed_items_.end(),
+        [&](const Note4PluginPushedItem& item) {
+            if (!IsCompletedItem(item)) return false;
+            if (record_dismissed) {
+                if (dismissed_done_ids_.size() >= 64) {
+                    dismissed_done_ids_.clear();
+                }
+                dismissed_done_ids_.insert(ItemIdentityKey(item));
+            }
+            return true;
+        });
+    if (it == pushed_items_.end()) {
+        return false;
+    }
+    pushed_items_.erase(it, pushed_items_.end());
+
+    const size_t eff_ps = std::clamp<size_t>(page_size_, 1, 8);
+    const size_t page_count =
+        std::max<size_t>(1, (pushed_items_.size() + eff_ps - 1) / eff_ps);
+    if (current_page_ >= page_count) {
+        current_page_ = page_count - 1;
+    }
+    return pushed_items_.size() != before;
+}
+
+void Note4DesktopPlugin::RebuildAgentSummaryVarsLocked() {
+    if (id_ != "desktop2_agent") {
+        return;
+    }
+    const size_t total = pushed_items_.size();
+    size_t urgent = 0;
+    size_t running = 0;
+    size_t c_codex = 0;
+    size_t c_agy = 0;
+    size_t c_zcode = 0;
+
+    for (const auto& item : pushed_items_) {
+        auto st_it = item.fields.find("status");
+        const std::string st = (st_it != item.fields.end()) ? st_it->second : "";
+        if (st == "approval" || st == "confirm" || st == "error") {
+            ++urgent;
+        } else if (st == "running") {
+            ++running;
+        }
+        auto ag_it = item.fields.find("agent");
+        const std::string ag = (ag_it != item.fields.end()) ? ag_it->second : "";
+        if (ag == "codex") ++c_codex;
+        else if (ag == "agy") ++c_agy;
+        else if (ag == "zcode") ++c_zcode;
+    }
+
+    if (urgent > 0) {
+        pushed_vars_["agent.summary_pill"] = "! 需处理 " + std::to_string(urgent);
+        pushed_vars_["agent.summary_urgent"] = "1";
+        if (running > 0) {
+            pushed_vars_["agent.summary_meta"] =
+                "执行中 " + std::to_string(running) + " · 共 " +
+                std::to_string(total) + " 任务";
+        } else {
+            pushed_vars_["agent.summary_meta"] =
+                "共 " + std::to_string(total) + " 项任务";
+        }
+    } else if (running > 0) {
+        pushed_vars_["agent.summary_pill"] = "执行中 " + std::to_string(running);
+        pushed_vars_["agent.summary_urgent"] = "0";
+        pushed_vars_["agent.summary_meta"] = "全部运行正常";
+    } else if (total > 0) {
+        pushed_vars_["agent.summary_pill"] = "已完成 " + std::to_string(total);
+        pushed_vars_["agent.summary_urgent"] = "0";
+        pushed_vars_["agent.summary_meta"] = "暂无待处理项";
+    } else {
+        pushed_vars_["agent.summary_pill"] = "空闲监听中";
+        pushed_vars_["agent.summary_urgent"] = "0";
+        pushed_vars_["agent.summary_meta"] = "等待 Agent 任务事件";
+    }
+
+    if (total == 0) {
+        pushed_vars_["agent.footer_left"] = "Hooks 就绪 · 按需推送";
+    } else {
+        std::string fl;
+        if (c_codex > 0) fl += "Codex " + std::to_string(c_codex);
+        if (c_agy > 0) {
+            if (!fl.empty()) fl += "  ";
+            fl += "AGY " + std::to_string(c_agy);
+        }
+        if (c_zcode > 0) {
+            if (!fl.empty()) fl += "  ";
+            fl += "ZCode " + std::to_string(c_zcode);
+        }
+        pushed_vars_["agent.footer_left"] = fl.empty() ? "Agent 活跃中" : fl;
+    }
+
+    if (urgent > 0) {
+        pushed_vars_["agent.footer_right"] =
+            "请回桌面处理 " + std::to_string(urgent) + " 项";
+    } else if (running > 0) {
+        pushed_vars_["agent.footer_right"] = "自动监控中";
+    } else {
+        pushed_vars_["agent.footer_right"] = "全部就绪";
+    }
+}
+
+void Note4DesktopPlugin::ApplyPushedData(
+    const std::map<std::string, std::string>& vars,
+    bool replace_vars,
+    const std::vector<Note4PluginPushedItem>& items,
+    bool has_items,
+    size_t page_size,
+    uint32_t ttl_sec,
+    bool reset_page) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (replace_vars) {
+        pushed_vars_ = vars;
+    } else {
+        for (const auto& kv : vars) {
+            pushed_vars_[kv.first] = kv.second;
+        }
+    }
+    bool mutated_items = false;
+    if (has_items) {
+        pushed_items_.clear();
+        const size_t limit = std::min<size_t>(items.size(), 32);
+        for (size_t i = 0; i < limit; ++i) {
+            const Note4PluginPushedItem& item = items[i];
+            const std::string key = ItemIdentityKey(item);
+            if (IsCompletedItem(item)) {
+                if (dismissed_done_ids_.count(key) > 0) {
+                    mutated_items = true;
+                    continue;
+                }
+            } else {
+                // Task became active again; un-dismiss its ID.
+                dismissed_done_ids_.erase(key);
+            }
+            pushed_items_.push_back(item);
+        }
+        // Automatically prune completed tasks when total count exceeds 12.
+        if (pushed_items_.size() > 12) {
+            if (PruneCompletedItemsLocked(true)) {
+                mutated_items = true;
+            }
+        }
+    }
+    if (page_size > 0) {
+        page_size_ = std::clamp<size_t>(page_size, 1, 8);
+    }
+    push_ttl_sec_ = ttl_sec;
+    pushed_at_us_ = NowMonotonicUs();
+    expired_rendered_ = false;
+
+    if (mutated_items) {
+        RebuildAgentSummaryVarsLocked();
+    }
+
+    const size_t page_count =
+        std::max<size_t>(1, (pushed_items_.size() + page_size_ - 1) / page_size_);
+    if (reset_page) {
+        current_page_ = 0;
+    } else if (current_page_ >= page_count) {
+        current_page_ = page_count - 1;
+    }
+}
+
+bool Note4DesktopPlugin::OnUpDownClick(int delta) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const size_t page_count =
+        std::max<size_t>(1, (pushed_items_.size() + page_size_ - 1) / page_size_);
+    if (page_count <= 1) {
+        return false;
+    }
+    const int n = static_cast<int>(page_count);
+    const int next = (static_cast<int>(current_page_) + delta % n + n) % n;
+    current_page_ = static_cast<size_t>(next);
+    return true;
+}
+
+bool Note4DesktopPlugin::OnOkDoubleClick() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!PruneCompletedItemsLocked(true)) {
+        return false;
+    }
+    ++clear_done_gen_;
+    RebuildAgentSummaryVarsLocked();
+    return true;
+}
+
+uint32_t Note4DesktopPlugin::ClearDoneGeneration() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return clear_done_gen_;
+}
+
+bool Note4DesktopPlugin::NeedsPeriodicPartialRefresh(
+    int64_t now_us, int64_t* out_interval_us) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (pushed_at_us_ <= 0) {
+        return false;
+    }
+    const bool expired =
+        (push_ttl_sec_ > 0) &&
+        ((now_us - pushed_at_us_) >
+         static_cast<int64_t>(push_ttl_sec_) * 1000000LL);
+    if (expired) {
+        if (!expired_rendered_) {
+            if (out_interval_us != nullptr) {
+                *out_interval_us = 0;
+            }
+            return true;
+        }
+        return false;
+    }
+    for (const auto& item : pushed_items_) {
+        if (item.ticking) {
+            if (out_interval_us != nullptr) {
+                *out_interval_us = 15LL * 1000000LL;  // 15s local elapsed tick
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
 void Note4DesktopPlugin::ApplyWeatherSnapshotLocked(
     const Note4WeatherSnapshot& w) {
     vars_["weather.temp"] = std::to_string(w.current_temp);
@@ -533,6 +863,64 @@ esp_err_t Note4DesktopPlugin::Sync(const Note4Config& config, int timeout_ms) {
 void Note4DesktopPlugin::BuildLiveVarsLocked(
     std::map<std::string, std::string>* out) const {
     *out = vars_;
+    for (const auto& kv : pushed_vars_) {
+        (*out)[kv.first] = kv.second;
+    }
+
+    const int64_t now_us = NowMonotonicUs();
+    const bool has_push = (pushed_at_us_ > 0);
+    const bool expired =
+        !has_push ||
+        (push_ttl_sec_ > 0 &&
+         (now_us - pushed_at_us_) >
+             static_cast<int64_t>(push_ttl_sec_) * 1000000LL);
+    if (has_push && expired) {
+        expired_rendered_ = true;
+    }
+    const bool hub_online = has_push && !expired;
+    (*out)["hub.online"] = hub_online ? "1" : "0";
+    if (!hub_online) {
+        (*out)["agent.hub_online"] = "0";
+    }
+
+    const size_t eff_page_size = std::clamp<size_t>(page_size_, 1, 8);
+    const size_t total_items = hub_online ? pushed_items_.size() : 0;
+    const size_t page_count =
+        std::max<size_t>(1, (total_items + eff_page_size - 1) / eff_page_size);
+    const size_t eff_page = std::min(current_page_, page_count - 1);
+
+    (*out)["items.count"] = std::to_string(total_items);
+    (*out)["items.has_any"] = (total_items > 0) ? "1" : "0";
+    (*out)["page.index"] = std::to_string(eff_page + 1);
+    (*out)["page.count"] = std::to_string(page_count);
+    (*out)["page.label"] =
+        std::to_string(eff_page + 1) + "/" + std::to_string(page_count);
+    (*out)["page.multi"] = (page_count > 1) ? "1" : "0";
+
+    const uint64_t delta_sec =
+        (hub_online && now_us > pushed_at_us_)
+            ? static_cast<uint64_t>((now_us - pushed_at_us_) / 1000000LL)
+            : 0ULL;
+
+    for (size_t i = 0; i < eff_page_size; ++i) {
+        const std::string prefix = "item." + std::to_string(i) + ".";
+        const size_t idx = eff_page * eff_page_size + i;
+        if (hub_online && idx < pushed_items_.size()) {
+            const Note4PluginPushedItem& item = pushed_items_[idx];
+            (*out)[prefix + "present"] = "1";
+            for (const auto& kv : item.fields) {
+                (*out)[prefix + kv.first] = kv.second;
+            }
+            if (item.has_elapsed) {
+                const uint64_t eff_sec =
+                    static_cast<uint64_t>(item.elapsed_sec) +
+                    (item.ticking ? delta_sec : 0ULL);
+                (*out)[prefix + "elapsed"] = FormatElapsedMmSs(eff_sec);
+            }
+        } else {
+            (*out)[prefix + "present"] = "0";
+        }
+    }
 
     int disp_hour = host_ctx_.local_tm.tm_hour;
     const bool is_12h = !host_ctx_.config.use_24h;
@@ -712,6 +1100,10 @@ void Note4DesktopPlugin::ExecuteDrawOp(
                 font = &ResolveFont(fb_font_name);
                 y += (old_h - font->line_height) / 2;
             }
+            if (JsonBool(node, "truncate", false) &&
+                canvas.MeasureUtf8(txt.c_str(), *font, spacing) > max_w) {
+                txt = TruncateUtf8ToWidth(canvas, txt, *font, max_w, spacing);
+            }
         }
 
         if (std::strcmp(align, "right") == 0) {
@@ -724,7 +1116,12 @@ void Note4DesktopPlugin::ExecuteDrawOp(
     } else if (std::strcmp(op, "pill") == 0) {
         const Note4BitmapFont& font = ResolveFont(JsonStr(node, "font", "zh12"));
         const std::string txt = ExpandTemplate(JsonStr(node, "text", ""), vars);
-        const bool filled = JsonBool(node, "filled", true);
+        bool filled = JsonBool(node, "filled", true);
+        const char* filled_var = JsonStr(node, "filled_var", "");
+        if (filled_var[0] != '\0') {
+            auto f_it = vars.find(filled_var);
+            filled = (f_it != vars.end()) && IsTruthy(f_it->second);
+        }
         const int w = canvas.MeasureUtf8(txt.c_str(), font) + 8;
         const int h = font.line_height + 2;
         const int y = oy + JsonInt(node, "y");
@@ -739,7 +1136,15 @@ void Note4DesktopPlugin::ExecuteDrawOp(
             canvas.TextUtf8(x + 4, y + 1, txt.c_str(), font, true);
         }
     } else if (std::strcmp(op, "icon") == 0) {
-        const char* name = JsonStr(node, "name", "");
+        std::string icon_name = JsonStr(node, "name", "");
+        const char* name_var = JsonStr(node, "name_var", "");
+        if (name_var[0] != '\0') {
+            auto n_it = vars.find(name_var);
+            if (n_it != vars.end() && !n_it->second.empty()) {
+                icon_name = n_it->second;
+            }
+        }
+        const char* name = icon_name.c_str();
         const int x = ox + JsonInt(node, "x");
         const int y = oy + JsonInt(node, "y");
         if (std::strcmp(name, "pin12") == 0) {
@@ -840,7 +1245,13 @@ void Note4DesktopPlugin::ExecuteDrawOp(
     } else if (std::strcmp(op, "cond_if") == 0) {
         const char* var_name = JsonStr(node, "var", "");
         auto it = vars.find(var_name);
-        const bool cond = (it != vars.end()) && IsTruthy(it->second);
+        const cJSON* eq_item = cJSON_GetObjectItem(node, "eq");
+        bool cond = false;
+        if (cJSON_IsString(eq_item) && eq_item->valuestring != nullptr) {
+            cond = (it != vars.end()) && (it->second == eq_item->valuestring);
+        } else {
+            cond = (it != vars.end()) && IsTruthy(it->second);
+        }
         const cJSON* branch = cJSON_GetObjectItem(
             node, cond ? "children" : "else_children");
         if (branch != nullptr && depth < kMaxLayoutDepth) {

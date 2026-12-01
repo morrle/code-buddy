@@ -200,7 +200,7 @@ Note4SettingsUi::MenuResult Note4SettingsUi::RunMenuLoop(
         if (board_ == nullptr || !board_->WaitButton(&evt, portMAX_DELAY)) {
             continue;
         }
-        if (evt.button == ZectrixButton::kDown &&
+        if (evt.button == ZectrixButton::kUpDown &&
             evt.action == ZectrixButtonAction::kLongPress) {
             return MenuResult::kShutdown;
         }
@@ -306,7 +306,7 @@ Note4SettingsUi::ConfirmResult Note4SettingsUi::RunConfirmDialog(
         if (board_ == nullptr || !board_->WaitButton(&evt, portMAX_DELAY)) {
             continue;
         }
-        if (evt.button == ZectrixButton::kDown &&
+        if (evt.button == ZectrixButton::kUpDown &&
             evt.action == ZectrixButtonAction::kLongPress) {
             return ConfirmResult::kShutdown;
         }
@@ -845,7 +845,7 @@ bool Note4SettingsUi::RunAboutScreen(const Note4Config& config,
         if (board_ == nullptr || !board_->WaitButton(&evt, portMAX_DELAY)) {
             continue;
         }
-        if (evt.button == ZectrixButton::kDown &&
+        if (evt.button == ZectrixButton::kUpDown &&
             evt.action == ZectrixButtonAction::kLongPress) {
             return true;
         }
