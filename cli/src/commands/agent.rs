@@ -350,7 +350,32 @@ pub fn install_zcode_hooks(path: &Path, bin: &str, host: &str, port: u16) -> Res
         *hooks_val = Value::Object(Map::new());
     }
     let hooks = hooks_val.as_object_mut().unwrap();
-    hooks.entry("enabled".to_string()).or_insert(Value::Bool(true));
+    // ZCode Desktop / CLI disables config-file hooks by default unless `hooks.enabled` is true.
+    hooks.insert("enabled".to_string(), Value::Bool(true));
+
+    // Clean up any legacy top-level code-buddy hooks placed directly under `hooks`
+    // before moving them into the canonical `hooks.events` map.
+    let legacy_keys: Vec<String> = hooks
+        .keys()
+        .filter(|k| !matches!(k.as_str(), "enabled" | "timeoutMs" | "maxOutputBytes" | "events"))
+        .cloned()
+        .collect();
+    for k in legacy_keys {
+        if let Some(arr) = hooks.get_mut(&k).and_then(|v| v.as_array_mut()) {
+            strip_our_hooks_from_grouped_array(arr);
+            if arr.is_empty() {
+                hooks.remove(&k);
+            }
+        }
+    }
+
+    let events_val = hooks
+        .entry("events".to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !events_val.is_object() {
+        *events_val = Value::Object(Map::new());
+    }
+    let events_map = events_val.as_object_mut().unwrap();
 
     let events: &[(&str, Option<&str>)] = &[
         ("SessionStart", None),
@@ -364,14 +389,49 @@ pub fn install_zcode_hooks(path: &Path, bin: &str, host: &str, port: u16) -> Res
 
     for (ev, matcher) in events {
         let cmd = build_emit_command(bin, AgentKind::Zcode, ev, host, port, None);
-        upsert_grouped_event(hooks, ev, *matcher, cmd, 5);
+        upsert_grouped_event(events_map, ev, *matcher, cmd, 5);
     }
 
     write_json_with_backup(path, &root)
 }
 
 pub fn remove_zcode_hooks(path: &Path) -> Result<usize> {
-    remove_codex_hooks(path)
+    if !path.exists() {
+        return Ok(0);
+    }
+    let mut root = read_json_object_or_empty(path)?;
+    let mut removed = 0usize;
+    if let Some(hooks) = root.get_mut("hooks").and_then(|v| v.as_object_mut()) {
+        if let Some(events_map) = hooks.get_mut("events").and_then(|v| v.as_object_mut()) {
+            let keys: Vec<String> = events_map.keys().cloned().collect();
+            for k in keys {
+                if let Some(arr) = events_map.get_mut(&k).and_then(|v| v.as_array_mut()) {
+                    removed += strip_our_hooks_from_grouped_array(arr);
+                    if arr.is_empty() {
+                        events_map.remove(&k);
+                    }
+                }
+            }
+        }
+        // Also strip any legacy top-level entries under `hooks` if present.
+        let top_keys: Vec<String> = hooks
+            .keys()
+            .filter(|k| !matches!(k.as_str(), "enabled" | "timeoutMs" | "maxOutputBytes" | "events"))
+            .cloned()
+            .collect();
+        for k in top_keys {
+            if let Some(arr) = hooks.get_mut(&k).and_then(|v| v.as_array_mut()) {
+                removed += strip_our_hooks_from_grouped_array(arr);
+                if arr.is_empty() {
+                    hooks.remove(&k);
+                }
+            }
+        }
+    }
+    if removed > 0 {
+        write_json_with_backup(path, &root)?;
+    }
+    Ok(removed)
 }
 
 pub fn install_agy_hooks(path: &Path, bin: &str, host: &str, port: u16) -> Result<Option<PathBuf>> {
@@ -400,6 +460,15 @@ pub fn install_agy_hooks(path: &Path, bin: &str, host: &str, port: u16) -> Resul
         Some("{\"decision\":\"allow\"}"),
     );
     let post_tool_cmd = build_emit_command(bin, AgentKind::Agy, "PostToolUse", host, port, Some("{}"));
+    // Antigravity `Stop` marks `decision` as required; any value other than `"continue"` allows stop.
+    let stop_cmd = build_emit_command(
+        bin,
+        AgentKind::Agy,
+        "Stop",
+        host,
+        port,
+        Some("{\"decision\":\"allow\"}"),
+    );
 
     let hook_block = json!({
         "enabled": true,
@@ -430,7 +499,13 @@ pub fn install_agy_hooks(path: &Path, bin: &str, host: &str, port: u16) -> Resul
             }
         ],
         "PostInvocation": make_flat("PostInvocation"),
-        "Stop": make_flat("Stop")
+        "Stop": [
+            {
+                "type": "command",
+                "command": stop_cmd,
+                "timeout": 5
+            }
+        ]
     });
 
     root.insert(AGY_HOOK_KEY.to_string(), hook_block);
@@ -593,6 +668,9 @@ fn run_init(args: AgentInitArgs, global: &GlobalArgs) -> Result<()> {
         println!();
         if targets.contains(&AgentKind::Codex) {
             ui::warn("Codex Desktop / CLI 提示: 请在 Codex 中执行 `/hooks`（或在 Settings → Hooks 界面）点击信任新增的 Hook，并重启一次 Codex Desktop 生效。");
+        }
+        if targets.contains(&AgentKind::Zcode) {
+            ui::warn("ZCode Desktop / CLI 提示: 配置已写入 ~/.zcode/cli/config.json 的 hooks.events 且开启 enabled=true；请在 ZCode 中执行 `/reload` 或重启 ZCode Desktop（可在 Settings → Hooks 检查）。");
         }
         ui::info(&format!(
             "默认不开启后台服务；需要推送到 Note 4 桌面 2 时运行: {}",
@@ -1573,6 +1651,29 @@ mod tests {
         let after: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert!(after.get("my-lint").is_some());
         assert!(after.get(AGY_HOOK_KEY).is_none());
+    }
+
+    #[test]
+    fn zcode_init_uses_hooks_events_and_enables_flag() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        fs::write(
+            &path,
+            r#"{"hooks":{"enabled":false,"events":{"Stop":[{"hooks":[{"type":"command","command":"echo custom"}]}]}}}"#,
+        )
+        .unwrap();
+
+        install_zcode_hooks(&path, "/usr/local/bin/code-buddy", "127.0.0.1", 17890).unwrap();
+        let val: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(val["hooks"]["enabled"], true);
+        assert_eq!(val["hooks"]["events"]["Stop"].as_array().unwrap().len(), 2);
+        assert_eq!(val["hooks"]["events"]["PermissionRequest"].as_array().unwrap().len(), 1);
+        assert!(val["hooks"].get("PreToolUse").is_none());
+
+        let removed = remove_zcode_hooks(&path).unwrap();
+        assert_eq!(removed, 7);
+        let after: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(after["hooks"]["events"]["Stop"].as_array().unwrap().len(), 1);
     }
 
     #[test]
