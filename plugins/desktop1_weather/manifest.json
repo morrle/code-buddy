@@ -1,0 +1,121 @@
+{
+  "id": "desktop1_weather",
+  "name": "天气看板",
+  "version": "1.0.0",
+  "author": "Zectrix NOTE4",
+  "api_version": 1,
+  "data_sources": [
+    {
+      "type": "open_meteo_weather",
+      "name": "天气与空气质量"
+    },
+    {
+      "type": "online_quote",
+      "name": "今日谨言"
+    }
+  ],
+  "defaults": {
+    "weather.temp": "24",
+    "weather.humidity": "62",
+    "weather.wmo": "2",
+    "weather.label": "多云",
+    "weather.aqi": "38",
+    "weather.aqi_level": "优",
+    "weather.aqi_valid": "1",
+    "forecast.0.label": "明天",
+    "forecast.0.date": "12/02",
+    "forecast.0.wmo": "0",
+    "forecast.0.short": "晴",
+    "forecast.0.min": "17",
+    "forecast.0.max": "25",
+    "forecast.1.label": "周四",
+    "forecast.1.date": "12/03",
+    "forecast.1.wmo": "61",
+    "forecast.1.short": "小雨",
+    "forecast.1.min": "15",
+    "forecast.1.max": "21",
+    "forecast.2.label": "周五",
+    "forecast.2.date": "12/04",
+    "forecast.2.wmo": "2",
+    "forecast.2.short": "多云",
+    "forecast.2.min": "16",
+    "forecast.2.max": "23",
+    "quote.formatted": "「行到水穷处，坐看云起时。」 — 王维"
+  },
+  "layout": [
+    { "op": "hline", "x": 0, "y": 145, "w": 400 },
+    { "op": "hline", "x": 0, "y": 227, "w": 400 },
+    { "op": "vline", "x": 204, "y": 12, "h": 122 },
+
+    { "op": "text", "x": 14, "y": 28, "text": "{{time.hhmm}}", "font": "clock62", "spacing": -1 },
+    {
+      "op": "cond_if",
+      "var": "time.is_12h",
+      "children": [
+        { "op": "pill", "right_x": 194, "y": 12, "text": "{{time.ampm}}", "font": "zh12", "filled": false }
+      ]
+    },
+    {
+      "op": "cond_if",
+      "var": "config.show_lunar",
+      "children": [
+        {
+          "op": "text",
+          "x": 14,
+          "y": 102,
+          "text": "{{time.month}}月{{time.day}}日 {{time.weekday}} · {{time.lunar}}",
+          "fallback_text": "{{time.month}}月{{time.day}}日 {{time.weekday}} · {{time.lunar_short}}",
+          "max_w": 184,
+          "font": "zh12"
+        }
+      ],
+      "else_children": [
+        {
+          "op": "text",
+          "x": 14,
+          "y": 102,
+          "text": "{{time.year}}年{{time.month}}月{{time.day}}日  {{time.weekday}}",
+          "font": "zh12"
+        }
+      ]
+    },
+
+    { "op": "icon", "x": 216, "y": 13, "name": "pin12" },
+    { "op": "text", "x": 231, "y": 10, "text": "{{config.location}}", "font": "zh14" },
+    { "op": "text", "x": 388, "y": 12, "text": "{{weather.label}}", "font": "zh12", "align": "right" },
+
+    { "op": "weather_icon", "x": 216, "y": 38, "size": 48, "wmo_var": "weather.wmo" },
+    { "op": "temp_hero", "right_x": 388, "y": 43, "temp_var": "weather.temp" },
+
+    { "op": "dashed_hline", "x": 216, "y": 106, "w": 172, "dash": 2, "gap": 2 },
+    { "op": "icon", "x": 216, "y": 117, "name": "drop12" },
+    { "op": "text", "x": 230, "y": 116, "text": "湿度 {{weather.humidity}}%", "font": "zh12" },
+    { "op": "aqi_badge", "right_x": 388, "y": 116, "aqi_var": "weather.aqi", "level_var": "weather.aqi_level", "valid_var": "weather.aqi_valid" },
+
+    { "op": "dashed_vline", "x": 133, "y": 156, "h": 62, "dash": 2, "gap": 2 },
+    { "op": "dashed_vline", "x": 267, "y": 156, "h": 62, "dash": 2, "gap": 2 },
+
+    { "op": "text", "x": 66, "y": 153, "text": "{{forecast.0.label}} {{forecast.0.date}}", "font": "zh12", "align": "center" },
+    { "op": "weather_pair", "cx": 66, "y": 173, "wmo_var": "forecast.0.wmo", "label_var": "forecast.0.short" },
+    { "op": "text", "x": 66, "y": 203, "text": "{{forecast.0.min}}° ~ {{forecast.0.max}}°", "font": "num15", "align": "center" },
+
+    { "op": "text", "x": 200, "y": 153, "text": "{{forecast.1.label}} {{forecast.1.date}}", "font": "zh12", "align": "center" },
+    { "op": "weather_pair", "cx": 200, "y": 173, "wmo_var": "forecast.1.wmo", "label_var": "forecast.1.short" },
+    { "op": "text", "x": 200, "y": 203, "text": "{{forecast.1.min}}° ~ {{forecast.1.max}}°", "font": "num15", "align": "center" },
+
+    { "op": "text", "x": 333, "y": 153, "text": "{{forecast.2.label}} {{forecast.2.date}}", "font": "zh12", "align": "center" },
+    { "op": "weather_pair", "cx": 333, "y": 173, "wmo_var": "forecast.2.wmo", "label_var": "forecast.2.short" },
+    { "op": "text", "x": 333, "y": 203, "text": "{{forecast.2.min}}° ~ {{forecast.2.max}}°", "font": "num15", "align": "center" },
+
+    {
+      "op": "text",
+      "x": 200,
+      "y": 242,
+      "text": "{{quote.formatted}}",
+      "font": "zh14",
+      "fallback_font": "zh12",
+      "max_w": 378,
+      "align": "center"
+    }
+  ]
+}

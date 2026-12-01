@@ -1,0 +1,71 @@
+# ==============================================================================
+# code-buddy (.gitignore)
+# ==============================================================================
+
+# --- 项目内部备份 ---
+/backup/
+
+# --- 本地工具链、虚拟环境与上游参考源码（仅忽略根目录，保留 firmware/tools 与 plugins/tools） ---
+/tools/
+/.venv/
+/venv/
+/reference/
+
+# --- 敏感文件、密钥与凭据 ---
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.cer
+*.der
+*.jks
+*.keystore
+secrets.*
+*.secret
+*credentials*
+*wifi_secrets*
+*.nvs
+*_flash_*.bin
+
+# --- macOS 专属文件 ---
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.DocumentRevisions-V100
+.fseventsd
+.Spotlight-V100
+.TemporaryItems
+.Trashes
+.VolumeIcon.icns
+.com.apple.timemachine.donotpresent
+Icon?
+
+# --- ESP-IDF / 固件构建产物 ---
+firmware/build/
+firmware/sdkconfig
+firmware/sdkconfig.old
+firmware/managed_components/
+firmware/dependencies.lock
+
+# --- Rust CLI 构建产物（后续子项目） ---
+target/
+**/*.rs.bk
+
+# --- Python 缓存 ---
+**/__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# --- 编辑器与日志 ---
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+*.log
