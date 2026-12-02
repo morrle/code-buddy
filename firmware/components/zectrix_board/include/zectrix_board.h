@@ -5,6 +5,7 @@
 #include <memory>
 #include <mutex>
 
+#include "battery_estimator.h"
 #include "charge_status.h"
 #include "driver/i2c_master.h"
 #include "esp_adc/adc_cali.h"
@@ -81,7 +82,7 @@ private:
     esp_err_t InitPowerAndGpio();
     esp_err_t InitI2c();
     void InitBatteryAdc();
-    bool ReadBattery(uint16_t* voltage_mv, uint8_t* percent);
+    bool ReadBatteryVoltageMv(uint16_t* voltage_mv);
 
     mutable std::mutex power_mutex_;
     mutable std::mutex audio_mutex_;
@@ -94,6 +95,7 @@ private:
     std::unique_ptr<RtcPcf8563> rtc_;
     std::unique_ptr<AudioCodec> audio_;
     ChargeStatus charge_status_;
+    BatteryEstimator battery_estimator_;
     bool audio_started_ = false;
 };
 

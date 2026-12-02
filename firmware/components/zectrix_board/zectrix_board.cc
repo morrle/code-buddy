@@ -190,6 +190,7 @@ void ZectrixBoard::InitBatteryAdc() {
 
     adc_cali_curve_fitting_config_t calibration_config = {};
     calibration_config.unit_id = ADC_UNIT_1;
+    calibration_config.chan = kBatteryAdcChannel;
     calibration_config.atten = ADC_ATTEN_DB_12;
     calibration_config.bitwidth = ADC_BITWIDTH_12;
     if (adc_cali_create_scheme_curve_fitting(&calibration_config,
@@ -494,39 +495,61 @@ void ZectrixBoard::ShutdownAudio() {
     gpio_hold_en(ZECTRIX_AUDIO_PA);
 }
 
-bool ZectrixBoard::ReadBattery(uint16_t* voltage_mv, uint8_t* percent) {
-    if (voltage_mv == nullptr || percent == nullptr || adc_handle_ == nullptr ||
+bool ZectrixBoard::ReadBatteryVoltageMv(uint16_t* voltage_mv) {
+    if (voltage_mv == nullptr || adc_handle_ == nullptr ||
         adc_cali_ == nullptr) {
         return false;
     }
 
-    int voltage_sum = 0;
-    for (int i = 0; i < 10; ++i) {
+    // Take 16 ADC samples and compute a trimmed mean (discard 4 lowest and 4
+    // highest) to reject ESP32-S3 SAR ADC impulse spikes from Wi-Fi / EPD switching.
+    constexpr size_t kSampleCount = 16;
+    constexpr size_t kTrimCount = 4;
+    std::array<int, kSampleCount> samples = {};
+    for (size_t i = 0; i < kSampleCount; ++i) {
         int raw = 0;
         int pin_mv = 0;
         if (adc_oneshot_read(adc_handle_, kBatteryAdcChannel, &raw) != ESP_OK ||
             adc_cali_raw_to_voltage(adc_cali_, raw, &pin_mv) != ESP_OK) {
             return false;
         }
-        voltage_sum += pin_mv * 2;
+        samples[i] = std::max(0, pin_mv * 2);
     }
 
-    const int average_mv = voltage_sum / 10;
-    const int calculated =
-        (-average_mv * average_mv + 9016 * average_mv - 19189000) / 10000;
-    *voltage_mv = static_cast<uint16_t>(std::max(0, average_mv));
-    *percent = static_cast<uint8_t>(std::clamp(calculated, 0, 100));
+    std::sort(samples.begin(), samples.end());
+    int trimmed_sum = 0;
+    constexpr size_t kKeptCount = kSampleCount - 2 * kTrimCount;
+    for (size_t i = kTrimCount; i < kSampleCount - kTrimCount; ++i) {
+        trimmed_sum += samples[i];
+    }
+    const int average_mv =
+        (trimmed_sum + static_cast<int>(kKeptCount / 2)) /
+        static_cast<int>(kKeptCount);
+    *voltage_mv = static_cast<uint16_t>(std::clamp(average_mv, 0, 65535));
     return average_mv > 0;
 }
 
 ZectrixPowerSnapshot ZectrixBoard::ReadPowerSnapshot() {
     std::lock_guard<std::mutex> lock(power_mutex_);
+    const int64_t now_ms = esp_timer_get_time() / 1000;
     ZectrixPowerSnapshot result;
-    result.battery_valid = ReadBattery(&result.battery_mv,
-                                       &result.battery_percent);
-    charge_status_.Tick(esp_timer_get_time() / 1000, result.battery_mv,
-                        result.battery_valid);
+    result.battery_valid = ReadBatteryVoltageMv(&result.battery_mv);
+    charge_status_.Tick(now_ms, result.battery_mv, result.battery_valid);
     result.charge = charge_status_.Get();
+
+    BatteryEstimator::Mode mode = BatteryEstimator::Mode::kDischarging;
+    if (result.charge.no_battery || result.charge.fault) {
+        mode = BatteryEstimator::Mode::kInvalid;
+    } else if (result.charge.full) {
+        mode = BatteryEstimator::Mode::kFull;
+    } else if (result.charge.constant_voltage) {
+        mode = BatteryEstimator::Mode::kChargingCv;
+    } else if (result.charge.charging) {
+        mode = BatteryEstimator::Mode::kChargingCc;
+    }
+
+    result.battery_percent = battery_estimator_.Update(
+        now_ms, result.battery_mv, result.battery_valid, mode);
     return result;
 }
 

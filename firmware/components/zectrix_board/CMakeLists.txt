@@ -1,6 +1,7 @@
 idf_component_register(
     SRCS
         "zectrix_board.cc"
+        "battery_estimator.cc"
         "charge_status.cc"
         "i2c_bus_lock.cc"
         "i2c_device.cc"
