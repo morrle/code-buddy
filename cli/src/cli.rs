@@ -99,8 +99,11 @@ pub enum Commands {
     Wifi(WifiArgs),
 
     /// 配置设备天气所在地址与经纬度（配合天气插件使用）
-    #[command(aliases = ["loc", "weather"])]
+    #[command(alias = "loc")]
     Location(LocationArgs),
+
+    /// 配置与激活和风天气 JWT 认证（写入 API Host、项目 ID、凭据 ID 与 Ed25519 私钥）
+    Weather(WeatherArgs),
 
     /// 立即触发设备网络刷新（校时、天气、谨言与桌面插件数据源）
     #[command(alias = "sync")]
@@ -301,6 +304,47 @@ pub struct RefreshArgs {
     /// 仅更新数据缓存，不立即触发墨水屏全刷
     #[arg(long)]
     pub no_render: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct WeatherArgs {
+    #[command(subcommand)]
+    pub action: WeatherAction,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WeatherAction {
+    /// 配置和风天气 JWT 凭据并激活天气服务（公钥上传和风控制台，私钥传给设备）
+    Set {
+        /// 和风天气专属 API Host（控制台「设置」页查看，如 xxxx.re.qweatherapi.com）
+        #[arg(long = "api-host")]
+        api_host: String,
+
+        /// 和风天气开发者 ID（控制台「设置」页查看，对应 JWT Payload 的 `iss`）
+        #[arg(long = "developer-id", alias = "iss")]
+        developer_id: String,
+
+        /// 和风天气项目 ID（控制台「项目管理」查看，对应 JWT Payload 的 `sub`）
+        #[arg(long = "project-id", alias = "sub")]
+        project_id: String,
+
+        /// 和风天气凭据 ID（上传公钥后生成，对应 JWT Header 的 `kid`）
+        #[arg(long = "key-id", alias = "kid")]
+        key_id: String,
+
+        /// Ed25519 私钥文件路径（如 ./ed25519-private.pem，也可直接传 PEM 内容或 64 位 hex）
+        #[arg(long = "private-key", short = 'k')]
+        private_key: String,
+
+        /// 仅保存配置，不立即触发联网拉取天气
+        #[arg(long)]
+        no_sync: bool,
+    },
+    /// 查看当前和风天气 JWT 激活状态与配置
+    #[command(alias = "get")]
+    Status,
+    /// 清除和风天气 JWT 凭据并停用天气联网同步
+    Clear,
 }
 
 #[derive(Debug, Args)]

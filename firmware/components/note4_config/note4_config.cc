@@ -111,6 +111,17 @@ esp_err_t Note4ConfigStore::Load(Note4Config* out_config) const {
     LoadDouble(handle, "loc_lat", &out_config->latitude);
     LoadDouble(handle, "loc_lon", &out_config->longitude);
 
+    LoadString(handle, "qw_host", out_config->qweather_api_host,
+               sizeof(out_config->qweather_api_host));
+    LoadString(handle, "qw_iss", out_config->qweather_developer_id,
+               sizeof(out_config->qweather_developer_id));
+    LoadString(handle, "qw_sub", out_config->qweather_project_id,
+               sizeof(out_config->qweather_project_id));
+    LoadString(handle, "qw_kid", out_config->qweather_key_id,
+               sizeof(out_config->qweather_key_id));
+    LoadString(handle, "qw_priv", out_config->qweather_private_key,
+               sizeof(out_config->qweather_private_key));
+
     LoadU8(handle, "volume", &out_config->volume);
     out_config->volume = std::min<uint8_t>(out_config->volume, 100);
     LoadBool(handle, "h_chime", &out_config->hourly_chime);
@@ -160,6 +171,12 @@ esp_err_t Note4ConfigStore::Save(const Note4Config& config) const {
     set_ok(nvs_set_str(handle, "loc_name", config.location_name));
     set_ok(nvs_set_blob(handle, "loc_lat", &config.latitude, sizeof(double)));
     set_ok(nvs_set_blob(handle, "loc_lon", &config.longitude, sizeof(double)));
+
+    set_ok(nvs_set_str(handle, "qw_host", config.qweather_api_host));
+    set_ok(nvs_set_str(handle, "qw_iss", config.qweather_developer_id));
+    set_ok(nvs_set_str(handle, "qw_sub", config.qweather_project_id));
+    set_ok(nvs_set_str(handle, "qw_kid", config.qweather_key_id));
+    set_ok(nvs_set_str(handle, "qw_priv", config.qweather_private_key));
 
     set_ok(nvs_set_u8(handle, "volume", std::min<uint8_t>(config.volume, 100)));
     set_ok(nvs_set_u8(handle, "h_chime", config.hourly_chime ? 1 : 0));

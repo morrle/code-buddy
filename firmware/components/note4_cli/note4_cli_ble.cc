@@ -190,7 +190,7 @@ esp_err_t Note4CliBle::Start(const std::string& device_name) {
 
     running_.store(true, std::memory_order_release);
     worker_running_.store(true, std::memory_order_release);
-    if (xTaskCreate(WorkerTaskEntry, "note4_cli_ble", 12288, this, 4,
+    if (xTaskCreate(WorkerTaskEntry, "note4_cli_ble", 10240, this, 4,
                     &worker_task_) != pdPASS) {
         cleanup_start_fail();
         return ESP_ERR_NO_MEM;

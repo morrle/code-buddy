@@ -43,6 +43,9 @@ private:
     static esp_err_t HandleWifiScanGet(httpd_req_t* req);
     static esp_err_t HandleLocationPost(httpd_req_t* req);
     static esp_err_t HandleLocationGet(httpd_req_t* req);
+    static esp_err_t HandleWeatherConfigPost(httpd_req_t* req);
+    static esp_err_t HandleWeatherConfigGet(httpd_req_t* req);
+    static esp_err_t HandleWeatherConfigDelete(httpd_req_t* req);
     static esp_err_t HandleNetworkRefreshPost(httpd_req_t* req);
     static void OnCloseSocket(httpd_handle_t hd, int sockfd);
 

@@ -25,6 +25,7 @@ async fn run() -> Result<()> {
         Commands::Shutdown(args) => commands::power::run_shutdown(args, &cli.global).await,
         Commands::Wifi(args) => commands::wifi::run_wifi(args, &cli.global).await,
         Commands::Location(args) => commands::location::run_location(args, &cli.global).await,
+        Commands::Weather(args) => commands::weather::run_weather(args, &cli.global).await,
         Commands::Refresh(args) => commands::refresh::run_refresh(args, &cli.global).await,
         Commands::Info(args) => commands::info::run_info(args, &cli.global).await,
         Commands::Backup(args) => commands::backup::run_backup(args, &cli.global).await,

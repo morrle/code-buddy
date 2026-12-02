@@ -77,6 +77,9 @@ public:
     uint8_t LastDisconnectReason() const {
         return last_disconnect_reason_.load(std::memory_order_acquire);
     }
+    esp_err_t LastError() const {
+        return static_cast<esp_err_t>(last_err_.load(std::memory_order_acquire));
+    }
     WifiIconState GetIconState() const;
 
 private:
@@ -93,6 +96,7 @@ private:
     std::atomic<bool> intentional_disconnect_{false};
     std::atomic<bool> scan_only_start_{false};
     std::atomic<uint8_t> last_disconnect_reason_{0};
+    std::atomic<int32_t> last_err_{ESP_OK};
     esp_netif_t* netif_ = nullptr;
     EventGroupHandle_t event_group_ = nullptr;
     esp_event_handler_instance_t wifi_handler_ = nullptr;

@@ -9,6 +9,7 @@ pub mod power;
 pub mod refresh;
 pub mod stream;
 pub mod version;
+pub mod weather;
 pub mod wifi;
 
 use std::time::Duration;
@@ -64,8 +65,16 @@ pub fn resolve_profile(global: &GlobalArgs) -> Result<ConnectionProfile> {
 
 /// Resolve profile and open an active `DeviceTransport`.
 pub async fn connect_active_transport(global: &GlobalArgs) -> Result<(ConnectionProfile, Box<dyn DeviceTransport>)> {
+    connect_active_transport_min_timeout(global, 1).await
+}
+
+/// Resolve profile and open an active `DeviceTransport` with at least `min_timeout_secs`.
+pub async fn connect_active_transport_min_timeout(
+    global: &GlobalArgs,
+    min_timeout_secs: u64,
+) -> Result<(ConnectionProfile, Box<dyn DeviceTransport>)> {
     let profile = resolve_profile(global)?;
-    let timeout = Duration::from_secs(global.timeout.max(1));
+    let timeout = Duration::from_secs(global.timeout.max(min_timeout_secs).max(1));
     let transport = open_transport(&profile, timeout).await?;
     Ok((profile, transport))
 }

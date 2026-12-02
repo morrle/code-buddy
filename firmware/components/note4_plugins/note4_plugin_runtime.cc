@@ -826,7 +826,7 @@ esp_err_t Note4DesktopPlugin::Sync(const Note4Config& config, int timeout_ms) {
     for (const DataSourceDef& ds : data_sources_) {
         const int remaining_ms = static_cast<int>(
             (deadline_us - esp_timer_get_time()) / 1000LL);
-        if (remaining_ms < 500) {
+        if (remaining_ms < 500 && ds.type != "online_quote") {
             ESP_LOGW(kTag, "plugin '%s' sync budget exhausted before '%s'",
                      id_.c_str(), ds.type.c_str());
             overall = ESP_ERR_TIMEOUT;
@@ -834,27 +834,41 @@ esp_err_t Note4DesktopPlugin::Sync(const Note4Config& config, int timeout_ms) {
         }
         esp_err_t err = ESP_OK;
         if (ds.type == "open_meteo_weather") {
-            Note4WeatherSnapshot w;
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                w = last_weather_;
-            }
-            err = note4_weather::FetchOpenMeteo(
-                config.latitude, config.longitude, &w, remaining_ms);
-            if (err == ESP_OK) {
-                note4_weather::SaveCache(w);
-                std::lock_guard<std::mutex> lock(mutex_);
-                last_weather_ = w;
-                ApplyWeatherSnapshotLocked(w);
+            if (!config.IsWeatherActivated()) {
+                ESP_LOGI(kTag,
+                         "skipping weather sync (not activated; configure via "
+                         "'code-buddy weather set')");
+                err = ESP_OK;
+            } else {
+                Note4WeatherSnapshot w;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    w = last_weather_;
+                }
+                err = note4_weather::FetchWeather(config, &w, remaining_ms);
+                if (err == ESP_OK) {
+                    note4_weather::SaveCache(w);
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    last_weather_ = w;
+                    ApplyWeatherSnapshotLocked(w);
+                }
             }
         } else if (ds.type == "online_quote") {
+            // Give online_quote its own independent budget so Cloudflare TLS on
+            // ESP32-S3 is never starved by prior weather requests.
             Note4QuoteSnapshot q;
-            err = note4_quote::FetchOnlineQuote(&q, remaining_ms);
-            if (err == ESP_OK) {
+            const int quote_budget = std::max(remaining_ms, 6000);
+            if (note4_quote::FetchOnlineQuote(&q, quote_budget) == ESP_OK) {
                 note4_quote::SaveCache(q);
                 std::lock_guard<std::mutex> lock(mutex_);
                 ApplyQuoteSnapshotLocked(q);
+            } else {
+                // Quote is non-critical decoration; keep cached/default quote
+                // without failing weather sync or re-triggering QWeather retries.
+                ESP_LOGW(kTag,
+                         "online_quote sync failed (keeping cached quote)");
             }
+            err = ESP_OK;
         } else if (ds.type == "http_json") {
             err = SyncGenericHttpJson(ds, config, remaining_ms);
         } else {

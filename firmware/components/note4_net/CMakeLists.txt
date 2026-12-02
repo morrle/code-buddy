@@ -1,5 +1,6 @@
 idf_component_register(
     SRCS
+        "note4_ed25519.cc"
         "note4_http.cc"
         "note4_wifi.cc"
         "note4_time_sync.cc"

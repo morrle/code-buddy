@@ -25,6 +25,22 @@ struct Note4Config {
     double latitude = kDefaultLatitude;
     double longitude = kDefaultLongitude;
 
+    // QWeather (和风天气) JWT authentication credentials.
+    // Weather sync remains inactive until activated via CLI with private key.
+    char qweather_api_host[96] = {};      // 专属 API Host (e.g. xxxx.re.qweatherapi.com)
+    char qweather_developer_id[48] = {};  // 开发者 ID (JWT payload `iss`)
+    char qweather_project_id[48] = {};    // 项目 ID (JWT payload `sub`)
+    char qweather_key_id[48] = {};        // 凭据 ID (JWT header `kid`)
+    char qweather_private_key[65] = {};   // 32-byte Ed25519 seed as 64-char hex
+
+    bool IsWeatherActivated() const {
+        return qweather_api_host[0] != '\0' &&
+               qweather_developer_id[0] != '\0' &&
+               qweather_project_id[0] != '\0' &&
+               qweather_key_id[0] != '\0' &&
+               qweather_private_key[0] != '\0';
+    }
+
     // 1. 声音提醒 (Sound & Alerts)
     uint8_t volume = 70;            // 0..100 (step 10)
     bool hourly_chime = true;       // 准时播报

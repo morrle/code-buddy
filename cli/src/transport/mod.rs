@@ -16,7 +16,8 @@ use crate::n4p::DesktopImportPlan;
 use crate::protocol::{
     BackupScope, DesktopImportResult, DesktopSlotInfo, DeviceInfo, LocationConfig,
     LocationSetRequest, LogLine, PowerAck, PowerAction, RefreshResult, RefreshTarget,
-    TransportKind, WifiApInfo, WifiConfigRequest, WifiConfigStatus,
+    TransportKind, WeatherConfigRequest, WeatherConfigStatus, WifiApInfo, WifiConfigRequest,
+    WifiConfigStatus,
 };
 
 /// Callback invoked during long transfers: `(bytes_done, total_bytes_optional)`.
@@ -85,6 +86,12 @@ pub trait DeviceTransport: Send + Sync {
     async fn set_location(&self, req: &LocationSetRequest) -> Result<LocationConfig>;
 
     async fn get_location(&self) -> Result<LocationConfig>;
+
+    async fn set_weather_config(&self, req: &WeatherConfigRequest) -> Result<WeatherConfigStatus>;
+
+    async fn get_weather_config(&self) -> Result<WeatherConfigStatus>;
+
+    async fn clear_weather_config(&self) -> Result<WeatherConfigStatus>;
 
     async fn refresh_network(
         &self,

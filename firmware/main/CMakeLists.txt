@@ -18,6 +18,7 @@ idf_component_register(
         app_update
         bootloader_support
         nvs_flash
+        json
 )
 
 target_compile_features(${COMPONENT_LIB} PRIVATE cxx_std_17)

@@ -4,12 +4,39 @@
 #include <cstdlib>
 #include <cstring>
 
+#ifdef ESP_PLATFORM
+#include "esp_heap_caps.h"
+#endif
+
+Note4Canvas::Note4Canvas() {
+#ifdef ESP_PLATFORM
+    pixels_ = static_cast<uint8_t*>(heap_caps_calloc_prefer(
+        ZECTRIX_EPD_1BPP_FRAME_BYTES, 1, 2,
+        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_8BIT));
+#else
+    pixels_ = static_cast<uint8_t*>(
+        std::calloc(ZECTRIX_EPD_1BPP_FRAME_BYTES, 1));
+#endif
+}
+
+Note4Canvas::~Note4Canvas() {
+    if (pixels_ != nullptr) {
+#ifdef ESP_PLATFORM
+        heap_caps_free(pixels_);
+#else
+        std::free(pixels_);
+#endif
+        pixels_ = nullptr;
+    }
+}
+
 void Note4Canvas::Clear(bool white) {
-    pixels_.fill(white ? 0xFF : 0x00);
+    if (pixels_ == nullptr) return;
+    std::memset(pixels_, white ? 0xFF : 0x00, ZECTRIX_EPD_1BPP_FRAME_BYTES);
 }
 
 void Note4Canvas::Pixel(int x, int y, bool black) {
-    if (x < 0 || x >= kWidth || y < 0 || y >= kHeight) {
+    if (pixels_ == nullptr || x < 0 || x >= kWidth || y < 0 || y >= kHeight) {
         return;
     }
     uint8_t& byte = pixels_[static_cast<size_t>(y) * kStride + x / 8];
@@ -22,7 +49,7 @@ void Note4Canvas::Pixel(int x, int y, bool black) {
 }
 
 bool Note4Canvas::IsBlack(int x, int y) const {
-    if (x < 0 || x >= kWidth || y < 0 || y >= kHeight) {
+    if (pixels_ == nullptr || x < 0 || x >= kWidth || y < 0 || y >= kHeight) {
         return false;
     }
     const uint8_t byte = pixels_[static_cast<size_t>(y) * kStride + x / 8];
@@ -31,7 +58,7 @@ bool Note4Canvas::IsBlack(int x, int y) const {
 }
 
 void Note4Canvas::HLine(int x, int y, int width, bool black) {
-    if (width <= 0 || y < 0 || y >= kHeight) {
+    if (pixels_ == nullptr || width <= 0 || y < 0 || y >= kHeight) {
         return;
     }
     const int left = std::max(0, x);
@@ -40,7 +67,7 @@ void Note4Canvas::HLine(int x, int y, int width, bool black) {
         return;
     }
 
-    uint8_t* row = pixels_.data() + static_cast<size_t>(y) * kStride;
+    uint8_t* row = pixels_ + static_cast<size_t>(y) * kStride;
     const int first_byte = left >> 3;
     const int last_byte = (right - 1) >> 3;
     const uint8_t first_mask = static_cast<uint8_t>(0xFFU >> (left & 7));
@@ -448,7 +475,8 @@ void Note4Canvas::ExtractSubRect(const Note4Rect& rect,
         const uint8_t tail_pad =
             rem_bits == 0 ? 0x00 : static_cast<uint8_t>(0xFFU >> rem_bits);
         for (int row = 0; row < rect.height; ++row) {
-            const uint8_t* src = pixels_.data() +
+            if (pixels_ == nullptr) return;
+            const uint8_t* src = pixels_ +
                                  static_cast<size_t>(rect.y + row) * kStride +
                                  src_col_byte;
             uint8_t* dst = out->data() + static_cast<size_t>(row) * row_bytes;

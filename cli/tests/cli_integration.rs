@@ -23,6 +23,7 @@ use code_buddy::commands::wifi::run_wifi_with_transport;
 use code_buddy::error::{CliError, Result};
 use code_buddy::n4p::{parse_and_validate, DesktopImportPlan};
 use code_buddy::protocol::{
+    WeatherConfigRequest, WeatherConfigStatus,
     BackupScope, BatteryInfo, DesktopImportResult, DesktopSlotInfo, DesktopSummary, DeviceInfo,
     FirmwareInfo, HardwareInfo, LocationConfig, LocationSetRequest, LogLine, NetworkStatus,
     PowerAck, PowerAction, RefreshResult, RefreshTarget, ResourceUsage, TransportKind, WifiApInfo,
@@ -372,6 +373,56 @@ impl DeviceTransport for MockTransport {
 
     async fn get_location(&self) -> Result<LocationConfig> {
         Ok(self.state.lock().unwrap().location.clone())
+    }
+
+    async fn set_weather_config(&self, req: &WeatherConfigRequest) -> Result<WeatherConfigStatus> {
+        let activated = !req.api_host.is_empty()
+            && !req.developer_id.is_empty()
+            && !req.project_id.is_empty()
+            && !req.key_id.is_empty()
+            && req.private_key_hex.len() == 64;
+        Ok(WeatherConfigStatus {
+            provider: "qweather".into(),
+            auth_mode: Some("jwt".into()),
+            activated,
+            api_host: Some(req.api_host.clone()),
+            developer_id: Some(req.developer_id.clone()),
+            project_id: Some(req.project_id.clone()),
+            key_id: Some(req.key_id.clone()),
+            has_private_key: !req.private_key_hex.is_empty(),
+            public_key_fingerprint: Some("d75a9801..f707511a".into()),
+            message: Some("QWeather JWT activated".into()),
+        })
+    }
+
+    async fn get_weather_config(&self) -> Result<WeatherConfigStatus> {
+        Ok(WeatherConfigStatus {
+            provider: "qweather".into(),
+            auth_mode: Some("jwt".into()),
+            activated: false,
+            api_host: None,
+            developer_id: None,
+            project_id: None,
+            key_id: None,
+            has_private_key: false,
+            public_key_fingerprint: None,
+            message: None,
+        })
+    }
+
+    async fn clear_weather_config(&self) -> Result<WeatherConfigStatus> {
+        Ok(WeatherConfigStatus {
+            provider: "qweather".into(),
+            auth_mode: Some("jwt".into()),
+            activated: false,
+            api_host: None,
+            developer_id: None,
+            project_id: None,
+            key_id: None,
+            has_private_key: false,
+            public_key_fingerprint: None,
+            message: Some("QWeather JWT credentials cleared".into()),
+        })
     }
 
     async fn refresh_network(

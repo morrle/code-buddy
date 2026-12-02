@@ -19,8 +19,8 @@ use crate::n4p::DesktopImportPlan;
 use crate::protocol::{
     BackupScope, DesktopImportResult, DesktopSlotInfo, DeviceInfo, DiscoveredDevice,
     LocationConfig, LocationSetRequest, LogLine, PowerAck, PowerAction, RefreshResult,
-    RefreshTarget, TransportKind, WifiApInfo, WifiConfigRequest, WifiConfigStatus,
-    MDNS_SERVICE_TYPE,
+    RefreshTarget, TransportKind, WeatherConfigRequest, WeatherConfigStatus, WifiApInfo,
+    WifiConfigRequest, WifiConfigStatus, MDNS_SERVICE_TYPE,
 };
 use crate::transport::{BackupTransferResult, DeviceTransport, ProgressCallback};
 
@@ -574,6 +574,47 @@ impl DeviceTransport for WifiTransport {
             .map_err(|e| CliError::Protocol(format!("解析 /api/v1/location 响应失败: {e}")))
     }
 
+    async fn set_weather_config(&self, req: &WeatherConfigRequest) -> Result<WeatherConfigStatus> {
+        let mut builder = self
+            .client
+            .post(self.http_url("/api/v1/weather/config"))
+            .json(req);
+        if req.sync_now {
+            builder = builder.timeout(Duration::from_secs(45));
+        }
+        let resp = builder.send().await.map_err(Self::map_reqwest_err)?;
+        let resp = Self::check_response(resp).await?;
+        resp.json::<WeatherConfigStatus>()
+            .await
+            .map_err(|e| CliError::Protocol(format!("解析 /api/v1/weather/config 响应失败: {e}")))
+    }
+
+    async fn get_weather_config(&self) -> Result<WeatherConfigStatus> {
+        let resp = self
+            .client
+            .get(self.http_url("/api/v1/weather/config"))
+            .send()
+            .await
+            .map_err(Self::map_reqwest_err)?;
+        let resp = Self::check_response(resp).await?;
+        resp.json::<WeatherConfigStatus>()
+            .await
+            .map_err(|e| CliError::Protocol(format!("解析 /api/v1/weather/config 响应失败: {e}")))
+    }
+
+    async fn clear_weather_config(&self) -> Result<WeatherConfigStatus> {
+        let resp = self
+            .client
+            .delete(self.http_url("/api/v1/weather/config"))
+            .send()
+            .await
+            .map_err(Self::map_reqwest_err)?;
+        let resp = Self::check_response(resp).await?;
+        resp.json::<WeatherConfigStatus>()
+            .await
+            .map_err(|e| CliError::Protocol(format!("解析 /api/v1/weather/config 响应失败: {e}")))
+    }
+
     async fn refresh_network(
         &self,
         target: RefreshTarget,
@@ -582,6 +623,7 @@ impl DeviceTransport for WifiTransport {
         let resp = self
             .client
             .post(self.http_url("/api/v1/network/refresh"))
+            .timeout(Duration::from_secs(45))
             .json(&json!({
                 "target": target.as_str(),
                 "render": render_screen,

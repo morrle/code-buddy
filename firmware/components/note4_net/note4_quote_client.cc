@@ -123,10 +123,8 @@ esp_err_t FetchOnlineQuote(Note4QuoteSnapshot* out_quote, int timeout_ms) {
     if (out_quote == nullptr) {
         return ESP_ERR_INVALID_ARG;
     }
-    const int total_budget_ms = timeout_ms > 0 ? timeout_ms : 10000;
-    const int64_t deadline_us =
-        esp_timer_get_time() + static_cast<int64_t>(total_budget_ms) * 1000LL;
-    const int primary_ms = std::max(2000, (total_budget_ms * 2) / 3);
+    const int total_budget_ms = timeout_ms > 0 ? timeout_ms : 8000;
+    const int primary_ms = std::max(4500, std::min(total_budget_ms, 6000));
 
     Note4QuoteSnapshot fresh = {};
     if (TryFetchHitokoto(&fresh, primary_ms)) {
@@ -135,9 +133,7 @@ esp_err_t FetchOnlineQuote(Note4QuoteSnapshot* out_quote, int timeout_ms) {
                  fresh.text, fresh.author);
         return ESP_OK;
     }
-    const int remaining_ms = static_cast<int>(
-        (deadline_us - esp_timer_get_time()) / 1000LL);
-    if (remaining_ms >= 1000 && TryFetchJinrishici(&fresh, remaining_ms)) {
+    if (TryFetchJinrishici(&fresh, 3500)) {
         *out_quote = fresh;
         ESP_LOGI(kTag, "synced quote from Jinrishici: %s (%s)",
                  fresh.text, fresh.author);

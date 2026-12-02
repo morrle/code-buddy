@@ -69,9 +69,10 @@ bool ParseHttpDateToUtcEpoch(const char* date_hdr, time_t* out_epoch) {
 bool TrySyncViaHttpDate(int timeout_ms) {
     char date_buf[64] = {};
     esp_http_client_config_t cfg = {};
-    cfg.url = "https://api.open-meteo.com/v1/forecast?latitude=23.13&longitude=113.26&current=temperature_2m";
+    cfg.url = "https://www.baidu.com/";
     cfg.method = HTTP_METHOD_HEAD;
     cfg.timeout_ms = std::max(2000, timeout_ms);
+    cfg.buffer_size = 4096;
     cfg.crt_bundle_attach = esp_crt_bundle_attach;
     cfg.user_data = date_buf;
     cfg.event_handler = [](esp_http_client_event_t* evt) -> esp_err_t {

@@ -8,6 +8,7 @@
 #include <string>
 #include <utility>
 
+#include "cJSON.h"
 #include "esp_flash.h"
 #include "esp_heap_caps.h"
 #include "esp_idf_version.h"
@@ -924,13 +925,13 @@ private:
                 cfg, true, nullptr, filter,
                 keep_wifi_connected || defer_disconnect);
 
-            // If target=="weather" and no weather plugin matched, fetch Open-Meteo directly
-            // while Wi-Fi is still connected.
+            // If target=="weather" and no weather plugin matched, fetch configured
+            // weather provider directly while Wi-Fi is still connected.
             if (target == "weather" && report.providers_total == 0 &&
-                report.wifi_connected && wifi_.IsConnected()) {
+                report.wifi_connected && wifi_.IsConnected() &&
+                cfg.IsWeatherActivated()) {
                 Note4WeatherSnapshot w;
-                if (note4_weather::FetchOpenMeteo(cfg.latitude, cfg.longitude,
-                                                  &w, 10000) == ESP_OK) {
+                if (note4_weather::FetchWeather(cfg, &w, 10000) == ESP_OK) {
                     note4_weather::SaveCache(w);
                     report.providers_total = 1;
                     report.providers_succeeded = 1;
@@ -1354,7 +1355,19 @@ private:
 Note4TextStream& Note4GetTextStream() { return GlobalTextStream(); }
 Note4PluginManager& Note4GetPluginManager() { return GlobalPluginManager(); }
 
+static void* PsramJsonMalloc(size_t sz) {
+    return heap_caps_malloc_prefer(sz, 2,
+                                   MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT,
+                                   MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+}
+
+static void PsramJsonFree(void* ptr) { heap_caps_free(ptr); }
+
 extern "C" void app_main(void) {
+    // Route all cJSON allocations to 8MB PSRAM to preserve internal SRAM.
+    cJSON_Hooks json_hooks = {&PsramJsonMalloc, &PsramJsonFree};
+    cJSON_InitHooks(&json_hooks);
+
     static Note4App app;
     app.Run();
 }

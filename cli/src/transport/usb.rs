@@ -18,8 +18,9 @@ use crate::n4p::DesktopImportPlan;
 use crate::protocol::{
     encode_usb_frame, try_decode_usb_frame, BackupMetadata, BackupScope, DesktopImportResult,
     DesktopSlotInfo, DeviceInfo, DiscoveredDevice, LocationConfig, LocationSetRequest, LogLine,
-    PowerAck, PowerAction, RefreshResult, RefreshTarget, RpcRequest, TransportKind, WifiApInfo,
-    WifiConfigRequest, WifiConfigStatus, ESP32S3_USB_PID, ESP32S3_USB_VID,
+    PowerAck, PowerAction, RefreshResult, RefreshTarget, RpcRequest, TransportKind,
+    WeatherConfigRequest, WeatherConfigStatus, WifiApInfo, WifiConfigRequest, WifiConfigStatus,
+    ESP32S3_USB_PID, ESP32S3_USB_VID,
 };
 use crate::transport::{BackupTransferResult, DeviceTransport, ProgressCallback};
 
@@ -207,9 +208,17 @@ impl UsbTransport {
     }
 
     async fn rpc_call(&self, method: &str, params: Value) -> Result<Value> {
+        self.rpc_call_with_timeout(method, params, self.timeout).await
+    }
+
+    async fn rpc_call_with_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value> {
         let port_name = self.port_name.clone();
         let baud = self.baud;
-        let timeout = self.timeout;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let method_owned = method.to_string();
 
@@ -629,18 +638,45 @@ impl DeviceTransport for UsbTransport {
             .map_err(|e| CliError::Protocol(format!("location.get 响应解析失败: {e}")))
     }
 
+    async fn set_weather_config(&self, req: &WeatherConfigRequest) -> Result<WeatherConfigStatus> {
+        let params = serde_json::to_value(req).map_err(|e| CliError::Protocol(e.to_string()))?;
+        let timeout = if req.sync_now {
+            self.timeout.max(Duration::from_secs(45))
+        } else {
+            self.timeout
+        };
+        let val = self
+            .rpc_call_with_timeout("weather.config.set", params, timeout)
+            .await?;
+        serde_json::from_value(val)
+            .map_err(|e| CliError::Protocol(format!("weather.config.set 响应解析失败: {e}")))
+    }
+
+    async fn get_weather_config(&self) -> Result<WeatherConfigStatus> {
+        let val = self.rpc_call("weather.config.get", json!({})).await?;
+        serde_json::from_value(val)
+            .map_err(|e| CliError::Protocol(format!("weather.config.get 响应解析失败: {e}")))
+    }
+
+    async fn clear_weather_config(&self) -> Result<WeatherConfigStatus> {
+        let val = self.rpc_call("weather.config.clear", json!({})).await?;
+        serde_json::from_value(val)
+            .map_err(|e| CliError::Protocol(format!("weather.config.clear 响应解析失败: {e}")))
+    }
+
     async fn refresh_network(
         &self,
         target: RefreshTarget,
         render_screen: bool,
     ) -> Result<RefreshResult> {
         let val = self
-            .rpc_call(
+            .rpc_call_with_timeout(
                 "network.refresh",
                 json!({
                     "target": target.as_str(),
                     "render": render_screen,
                 }),
+                self.timeout.max(Duration::from_secs(45)),
             )
             .await?;
         serde_json::from_value(val)

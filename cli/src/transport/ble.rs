@@ -22,7 +22,8 @@ use crate::protocol::{
     encode_ble_frames, BackupMetadata, BackupScope, BleFrameReassembler, DesktopImportResult,
     DesktopSlotInfo, DeviceInfo, DiscoveredDevice, LocationConfig, LocationSetRequest, LogLine,
     PowerAck, PowerAction, RefreshResult, RefreshTarget, RpcRequest, RpcResponse, TransportKind,
-    WifiApInfo, WifiConfigRequest, WifiConfigStatus, BLE_CHAR_LOG_TX_UUID, BLE_CHAR_RPC_RX_UUID,
+    WeatherConfigRequest, WeatherConfigStatus, WifiApInfo, WifiConfigRequest, WifiConfigStatus,
+    BLE_CHAR_LOG_TX_UUID, BLE_CHAR_RPC_RX_UUID,
     BLE_CHAR_RPC_TX_UUID, BLE_CHAR_STREAM_RX_UUID, BLE_SERVICE_UUID,
 };
 use crate::transport::{BackupTransferResult, DeviceTransport, ProgressCallback};
@@ -641,6 +642,25 @@ impl DeviceTransport for BleTransport {
         let val = self.rpc_call("location.get", json!({})).await?;
         serde_json::from_value(val)
             .map_err(|e| CliError::Protocol(format!("BLE location.get 解析失败: {e}")))
+    }
+
+    async fn set_weather_config(&self, req: &WeatherConfigRequest) -> Result<WeatherConfigStatus> {
+        let params = serde_json::to_value(req).map_err(|e| CliError::Protocol(e.to_string()))?;
+        let val = self.rpc_call("weather.config.set", params).await?;
+        serde_json::from_value(val)
+            .map_err(|e| CliError::Protocol(format!("BLE weather.config.set 解析失败: {e}")))
+    }
+
+    async fn get_weather_config(&self) -> Result<WeatherConfigStatus> {
+        let val = self.rpc_call("weather.config.get", json!({})).await?;
+        serde_json::from_value(val)
+            .map_err(|e| CliError::Protocol(format!("BLE weather.config.get 解析失败: {e}")))
+    }
+
+    async fn clear_weather_config(&self) -> Result<WeatherConfigStatus> {
+        let val = self.rpc_call("weather.config.clear", json!({})).await?;
+        serde_json::from_value(val)
+            .map_err(|e| CliError::Protocol(format!("BLE weather.config.clear 解析失败: {e}")))
     }
 
     async fn refresh_network(

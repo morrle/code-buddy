@@ -22,6 +22,11 @@ public:
     static constexpr int kHeight = ZECTRIX_EPD_PANEL_HEIGHT;
     static constexpr int kStride = kWidth / 8;
 
+    Note4Canvas();
+    ~Note4Canvas();
+    Note4Canvas(const Note4Canvas&) = delete;
+    Note4Canvas& operator=(const Note4Canvas&) = delete;
+
     void Clear(bool white = true);
     void SetGlobalBold(bool enabled) { global_bold_ = enabled; }
     bool GlobalBold() const { return global_bold_; }
@@ -70,12 +75,12 @@ public:
     // suitable for zectrix_epd_refresh_partial_1bpp().
     void ExtractSubRect(const Note4Rect& rect, std::vector<uint8_t>* out) const;
 
-    uint8_t* data() { return pixels_.data(); }
-    const uint8_t* data() const { return pixels_.data(); }
-    size_t size() const { return pixels_.size(); }
+    uint8_t* data() { return pixels_; }
+    const uint8_t* data() const { return pixels_; }
+    size_t size() const { return ZECTRIX_EPD_1BPP_FRAME_BYTES; }
 
 private:
-    std::array<uint8_t, ZECTRIX_EPD_1BPP_FRAME_BYTES> pixels_ = {};
+    uint8_t* pixels_ = nullptr;
     bool global_bold_ = false;
 };
 

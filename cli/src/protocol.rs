@@ -515,6 +515,34 @@ pub struct RefreshResult {
     pub message: Option<String>,
 }
 
+/// Request payload for `weather.config.set` / `POST /api/v1/weather/config` (QWeather JWT).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WeatherConfigRequest {
+    pub api_host: String,
+    pub developer_id: String,
+    pub project_id: String,
+    pub key_id: String,
+    pub private_key_hex: String,
+    pub sync_now: bool,
+}
+
+/// Status returned by `weather.config.get` / `weather.config.set` / `weather.config.clear`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WeatherConfigStatus {
+    pub provider: String,
+    #[serde(default)]
+    pub auth_mode: Option<String>,
+    pub activated: bool,
+    pub api_host: Option<String>,
+    #[serde(default)]
+    pub developer_id: Option<String>,
+    pub project_id: Option<String>,
+    pub key_id: Option<String>,
+    pub has_private_key: bool,
+    pub public_key_fingerprint: Option<String>,
+    pub message: Option<String>,
+}
+
 /// Power control action (`reboot` or `shutdown`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

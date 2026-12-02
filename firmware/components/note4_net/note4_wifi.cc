@@ -95,6 +95,7 @@ esp_err_t Note4WifiManager::Init() {
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     err = esp_wifi_init(&cfg);
     if (err != ESP_OK) {
+        ESP_LOGE(kTag, "esp_wifi_init failed: %s", esp_err_to_name(err));
         return err;
     }
 
@@ -211,11 +212,15 @@ Note4WifiConnectResult Note4WifiManager::Connect(const char* ssid,
                                                  const char* password,
                                                  uint32_t timeout_ms) {
     std::lock_guard<std::mutex> op_lock(op_mutex_);
+    last_err_.store(ESP_OK, std::memory_order_release);
     if (ssid == nullptr || ssid[0] == '\0') {
         return Note4WifiConnectResult::kUnconfigured;
     }
     if (!initialized_) {
-        if (Init() != ESP_OK) {
+        esp_err_t init_err = Init();
+        if (init_err != ESP_OK) {
+            last_err_.store(init_err, std::memory_order_release);
+            ESP_LOGE(kTag, "Wi-Fi Init failed: %s", esp_err_to_name(init_err));
             return Note4WifiConnectResult::kDisconnectedOrUnreachable;
         }
     }
@@ -238,10 +243,15 @@ Note4WifiConnectResult Note4WifiManager::Connect(const char* ssid,
                      sizeof(wifi_cfg.sta.password) - 1);
     }
     wifi_cfg.sta.threshold.authmode =
-        (password != nullptr && password[0] != '\0') ? WIFI_AUTH_WPA_WPA2_PSK
+        (password != nullptr && password[0] != '\0') ? WIFI_AUTH_WPA2_PSK
                                                      : WIFI_AUTH_OPEN;
+    wifi_cfg.sta.pmf_cfg.capable = true;
+    wifi_cfg.sta.pmf_cfg.required = false;
 
-    if (esp_wifi_set_config(WIFI_IF_STA, &wifi_cfg) != ESP_OK) {
+    esp_err_t cfg_err = esp_wifi_set_config(WIFI_IF_STA, &wifi_cfg);
+    if (cfg_err != ESP_OK) {
+        last_err_.store(cfg_err, std::memory_order_release);
+        ESP_LOGE(kTag, "esp_wifi_set_config failed: %s", esp_err_to_name(cfg_err));
         return Note4WifiConnectResult::kDisconnectedOrUnreachable;
     }
 
@@ -252,7 +262,10 @@ Note4WifiConnectResult Note4WifiManager::Connect(const char* ssid,
     connecting_.store(true, std::memory_order_release);
 
     if (!started_) {
-        if (esp_wifi_start() != ESP_OK) {
+        esp_err_t start_err = esp_wifi_start();
+        if (start_err != ESP_OK) {
+            last_err_.store(start_err, std::memory_order_release);
+            ESP_LOGE(kTag, "esp_wifi_start failed: %s", esp_err_to_name(start_err));
             connecting_.store(false, std::memory_order_release);
             return Note4WifiConnectResult::kDisconnectedOrUnreachable;
         }
@@ -260,7 +273,10 @@ Note4WifiConnectResult Note4WifiManager::Connect(const char* ssid,
         started_ = true;
     } else {
         esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
-        if (esp_wifi_connect() != ESP_OK) {
+        esp_err_t conn_err = esp_wifi_connect();
+        if (conn_err != ESP_OK) {
+            last_err_.store(conn_err, std::memory_order_release);
+            ESP_LOGE(kTag, "esp_wifi_connect failed: %s", esp_err_to_name(conn_err));
             connecting_.store(false, std::memory_order_release);
             intentional_disconnect_.store(true, std::memory_order_release);
             esp_wifi_disconnect();

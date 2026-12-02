@@ -21,6 +21,7 @@ class Note4CliLogHub {
 public:
     static constexpr size_t kMaxRingLines = 128;
     static constexpr size_t kMaxPendingQueue = 64;
+    static constexpr size_t kMaxLineBytes = 256;
 
     using LogSinkFn = std::function<void(const std::string& line)>;
 
@@ -52,7 +53,7 @@ private:
     static void DispatchTaskEntry(void* arg);
     int HandleVprintf(const char* fmt, va_list args);
     void DispatchLoop();
-    void PushLine(const std::string& line);
+    void PushLine(const char* data, size_t len);
 
     vprintf_like_t orig_vprintf_ = nullptr;
     std::atomic<bool> running_{false};
@@ -62,8 +63,15 @@ private:
 
     mutable std::mutex console_mutex_;
     mutable std::mutex ring_mutex_;
-    std::deque<std::string> ring_;
-    std::deque<std::string> pending_;
+
+    // Flat PSRAM-backed fixed-slot ring buffers (zero internal SRAM overhead).
+    char* ring_buf_ = nullptr;
+    size_t ring_head_ = 0;
+    size_t ring_count_ = 0;
+
+    char* pending_buf_ = nullptr;
+    size_t pending_head_ = 0;
+    size_t pending_count_ = 0;
 
     struct SinkEntry {
         uint32_t id = 0;

@@ -6,7 +6,9 @@
 #include <cstring>
 #include <vector>
 
+#include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "freertos/idf_additions.h"
 #include "lwip/inet.h"
 #include "lwip/sockets.h"
 
@@ -174,7 +176,8 @@ esp_err_t Note4CliMdns::Start(const std::string& instance_name,
     sock_.store(s, std::memory_order_release);
     running_.store(true, std::memory_order_release);
     task_running_.store(true, std::memory_order_release);
-    if (xTaskCreate(TaskEntry, "note4_mdns", 4096, this, 3, &task_) != pdPASS) {
+    if (xTaskCreateWithCaps(TaskEntry, "note4_mdns", 4096, this, 3, &task_,
+                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
         running_.store(false, std::memory_order_release);
         task_running_.store(false, std::memory_order_release);
         const int fd = sock_.exchange(-1, std::memory_order_acq_rel);
@@ -214,6 +217,10 @@ void Note4CliMdns::Stop() {
          ++i) {
         vTaskDelay(pdMS_TO_TICKS(50));
     }
+    if (!task_running_.load(std::memory_order_acquire) && task_ != nullptr) {
+        vTaskDeleteWithCaps(task_);
+        task_ = nullptr;
+    }
     std::lock_guard<std::mutex> tx_lock(tx_mutex_);
     const int fd = sock_.exchange(-1, std::memory_order_acq_rel);
     if (fd >= 0) {
@@ -224,9 +231,8 @@ void Note4CliMdns::Stop() {
 void Note4CliMdns::TaskEntry(void* arg) {
     auto* self = static_cast<Note4CliMdns*>(arg);
     self->RunLoop();
-    self->task_ = nullptr;
     self->task_running_.store(false, std::memory_order_release);
-    vTaskDelete(nullptr);
+    vTaskSuspend(nullptr);
 }
 
 std::vector<uint8_t> Note4CliMdns::BuildResponsePacket(uint32_t ttl_secs,

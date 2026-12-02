@@ -138,9 +138,9 @@ esp_err_t Note4CliHttp::Start(uint16_t port) {
 
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.server_port = port;
-    cfg.stack_size = 12288;
+    cfg.stack_size = 10240;
     cfg.max_uri_handlers = 24;
-    cfg.max_open_sockets = 7;
+    cfg.max_open_sockets = 5;
     cfg.lru_purge_enable = true;
     cfg.recv_wait_timeout = 5;
     cfg.send_wait_timeout = 5;
@@ -185,6 +185,9 @@ esp_err_t Note4CliHttp::Start(uint16_t port) {
     reg("/api/v1/wifi/scan", HTTP_GET, HandleWifiScanGet);
     reg("/api/v1/location", HTTP_POST, HandleLocationPost);
     reg("/api/v1/location", HTTP_GET, HandleLocationGet);
+    reg("/api/v1/weather/config", HTTP_POST, HandleWeatherConfigPost);
+    reg("/api/v1/weather/config", HTTP_GET, HandleWeatherConfigGet);
+    reg("/api/v1/weather/config", HTTP_DELETE, HandleWeatherConfigDelete);
     reg("/api/v1/network/refresh", HTTP_POST, HandleNetworkRefreshPost);
 
     if (log_hub_ != nullptr) {
@@ -639,6 +642,18 @@ esp_err_t Note4CliHttp::HandleLocationPost(httpd_req_t* req) {
 
 esp_err_t Note4CliHttp::HandleLocationGet(httpd_req_t* req) {
     return DispatchSimpleGetOrDelete(req, "location.get");
+}
+
+esp_err_t Note4CliHttp::HandleWeatherConfigPost(httpd_req_t* req) {
+    return DispatchJsonPost(req, "weather.config.set");
+}
+
+esp_err_t Note4CliHttp::HandleWeatherConfigGet(httpd_req_t* req) {
+    return DispatchSimpleGetOrDelete(req, "weather.config.get");
+}
+
+esp_err_t Note4CliHttp::HandleWeatherConfigDelete(httpd_req_t* req) {
+    return DispatchSimpleGetOrDelete(req, "weather.config.clear");
 }
 
 esp_err_t Note4CliHttp::HandleNetworkRefreshPost(httpd_req_t* req) {

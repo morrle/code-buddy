@@ -1,14 +1,14 @@
 use colored::*;
 
 use crate::cli::{GlobalArgs, RefreshArgs};
-use crate::commands::connect_active_transport;
+use crate::commands::connect_active_transport_min_timeout;
 use crate::error::Result;
 use crate::protocol::RefreshTarget;
 use crate::transport::DeviceTransport;
 use crate::ui;
 
 pub async fn run_refresh(args: RefreshArgs, global: &GlobalArgs) -> Result<()> {
-    let (_profile, transport) = connect_active_transport(global).await?;
+    let (_profile, transport) = connect_active_transport_min_timeout(global, 45).await?;
     run_refresh_with_transport(
         transport.as_ref(),
         args.target,

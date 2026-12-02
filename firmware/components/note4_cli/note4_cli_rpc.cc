@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 
 #include "esp_chip_info.h"
 #include "esp_flash.h"
@@ -18,8 +19,10 @@
 #include "freertos/task.h"
 #include "mbedtls/base64.h"
 #include "mbedtls/sha256.h"
+#include "note4_ed25519.h"
 #include "note4_plugin_format.h"
 #include "note4_version.h"
+#include "note4_weather_client.h"
 #include "sdkconfig.h"
 
 namespace {
@@ -1304,7 +1307,7 @@ bool Note4CliRpc::DispatchMethod(const std::string& method,
             return false;
         }
 
-        const char* msg = "saved to NVS";
+        std::string msg = "saved to NVS";
         if (connect_now && cfg.wifi_mode != Note4WifiMode::kOffline &&
             host_.wifi_manager != nullptr) {
             const Note4WifiConnectResult conn =
@@ -1313,9 +1316,20 @@ bool Note4CliRpc::DispatchMethod(const std::string& method,
                 case Note4WifiConnectResult::kConnected:
                     msg = "Wi-Fi connected";
                     break;
-                case Note4WifiConnectResult::kDisconnectedOrUnreachable:
-                    msg = "AP unreachable or authentication failed";
+                case Note4WifiConnectResult::kDisconnectedOrUnreachable: {
+                    const esp_err_t drv_err = host_.wifi_manager->LastError();
+                    const uint8_t reason = host_.wifi_manager->LastDisconnectReason();
+                    if (drv_err != ESP_OK) {
+                        msg = std::string("Wi-Fi driver error: ") +
+                              esp_err_to_name(drv_err);
+                    } else if (reason != 0) {
+                        msg = "AP unreachable or authentication failed (reason=" +
+                              std::to_string(reason) + ")";
+                    } else {
+                        msg = "AP unreachable or authentication failed";
+                    }
                     break;
+                }
                 case Note4WifiConnectResult::kTimeoutPoorNetwork:
                     msg = "Wi-Fi connection timed out";
                     break;
@@ -1329,7 +1343,7 @@ bool Note4CliRpc::DispatchMethod(const std::string& method,
             host_.on_wifi_config_updated(connect_now);
         }
 
-        *out_result = BuildWifiStatusJson(cfg, msg);
+        *out_result = BuildWifiStatusJson(cfg, msg.c_str());
         return true;
     }
 
@@ -1523,6 +1537,202 @@ bool Note4CliRpc::DispatchMethod(const std::string& method,
             cJSON_AddNullToObject(res, "message");
         }
         *out_result = res;
+        return true;
+    }
+
+    auto build_weather_config_json = [&](const Note4Config& cfg,
+                                         const char* msg) -> cJSON* {
+        cJSON* res = cJSON_CreateObject();
+        cJSON_AddStringToObject(res, "provider", "qweather");
+        cJSON_AddStringToObject(res, "auth_mode", "jwt");
+        cJSON_AddBoolToObject(res, "activated", cfg.IsWeatherActivated());
+        if (cfg.qweather_api_host[0] != '\0') {
+            cJSON_AddStringToObject(res, "api_host", cfg.qweather_api_host);
+        } else {
+            cJSON_AddNullToObject(res, "api_host");
+        }
+        if (cfg.qweather_developer_id[0] != '\0') {
+            cJSON_AddStringToObject(res, "developer_id",
+                                    cfg.qweather_developer_id);
+        } else {
+            cJSON_AddNullToObject(res, "developer_id");
+        }
+        if (cfg.qweather_project_id[0] != '\0') {
+            cJSON_AddStringToObject(res, "project_id", cfg.qweather_project_id);
+        } else {
+            cJSON_AddNullToObject(res, "project_id");
+        }
+        if (cfg.qweather_key_id[0] != '\0') {
+            cJSON_AddStringToObject(res, "key_id", cfg.qweather_key_id);
+        } else {
+            cJSON_AddNullToObject(res, "key_id");
+        }
+        const bool has_priv = cfg.qweather_private_key[0] != '\0';
+        cJSON_AddBoolToObject(res, "has_private_key", has_priv);
+        if (has_priv) {
+            uint8_t seed[note4_ed25519::kSeedBytes] = {};
+            if (note4_ed25519::DecodeSeedHex(cfg.qweather_private_key, seed)) {
+                uint8_t pub[note4_ed25519::kPublicKeyBytes] = {};
+                note4_ed25519::DerivePublicKey(seed, pub);
+                char fp[24] = {};
+                std::snprintf(fp, sizeof(fp), "%02x%02x%02x%02x..%02x%02x%02x%02x",
+                              pub[0], pub[1], pub[2], pub[3],
+                              pub[28], pub[29], pub[30], pub[31]);
+                cJSON_AddStringToObject(res, "public_key_fingerprint", fp);
+            } else {
+                cJSON_AddNullToObject(res, "public_key_fingerprint");
+            }
+        } else {
+            cJSON_AddNullToObject(res, "public_key_fingerprint");
+        }
+        if (msg != nullptr && msg[0] != '\0') {
+            cJSON_AddStringToObject(res, "message", msg);
+        } else {
+            cJSON_AddNullToObject(res, "message");
+        }
+        return res;
+    };
+
+    // ---- 21. weather.config.get ----
+    if (method == "weather.config.get") {
+        Note4Config cfg;
+        if (host_.get_config) {
+            cfg = host_.get_config();
+        }
+        *out_result = build_weather_config_json(cfg, nullptr);
+        return true;
+    }
+
+    // ---- 22. weather.config.set ----
+    if (method == "weather.config.set") {
+        if (!host_.get_config || !host_.save_and_apply_config) {
+            *out_err_code = "NOT_READY";
+            *out_err_msg = "config callbacks unavailable";
+            return false;
+        }
+        Note4Config cfg = host_.get_config();
+
+        if (JsonHasNonNull(params, "api_host")) {
+            std::string host = JsonString(params, "api_host");
+            if (host.rfind("https://", 0) == 0) host.erase(0, 8);
+            else if (host.rfind("http://", 0) == 0) host.erase(0, 7);
+            while (!host.empty() && host.back() == '/') host.pop_back();
+            if (host.empty() || host.size() >= sizeof(cfg.qweather_api_host)) {
+                *out_err_code = "INVALID_ARG";
+                *out_err_msg = "api_host 不能为空且长度需 <= 95";
+                return false;
+            }
+            std::memset(cfg.qweather_api_host, 0, sizeof(cfg.qweather_api_host));
+            std::memcpy(cfg.qweather_api_host, host.data(), host.size());
+        }
+
+        if (JsonHasNonNull(params, "developer_id")) {
+            const std::string iss = JsonString(params, "developer_id");
+            if (iss.empty() || iss.size() >= sizeof(cfg.qweather_developer_id)) {
+                *out_err_code = "INVALID_ARG";
+                *out_err_msg = "developer_id (iss) 不能为空且长度需 <= 47";
+                return false;
+            }
+            std::memset(cfg.qweather_developer_id, 0,
+                        sizeof(cfg.qweather_developer_id));
+            std::memcpy(cfg.qweather_developer_id, iss.data(), iss.size());
+        }
+
+        if (JsonHasNonNull(params, "project_id")) {
+            const std::string sub = JsonString(params, "project_id");
+            if (sub.empty() || sub.size() >= sizeof(cfg.qweather_project_id)) {
+                *out_err_code = "INVALID_ARG";
+                *out_err_msg = "project_id (sub) 不能为空且长度需 <= 47";
+                return false;
+            }
+            std::memset(cfg.qweather_project_id, 0, sizeof(cfg.qweather_project_id));
+            std::memcpy(cfg.qweather_project_id, sub.data(), sub.size());
+        }
+
+        if (JsonHasNonNull(params, "key_id")) {
+            const std::string kid = JsonString(params, "key_id");
+            if (kid.empty() || kid.size() >= sizeof(cfg.qweather_key_id)) {
+                *out_err_code = "INVALID_ARG";
+                *out_err_msg = "key_id (kid) 不能为空且长度需 <= 47";
+                return false;
+            }
+            std::memset(cfg.qweather_key_id, 0, sizeof(cfg.qweather_key_id));
+            std::memcpy(cfg.qweather_key_id, kid.data(), kid.size());
+        }
+
+        if (JsonHasNonNull(params, "private_key_hex")) {
+            const std::string priv_hex = JsonString(params, "private_key_hex");
+            uint8_t test_seed[note4_ed25519::kSeedBytes] = {};
+            if (!note4_ed25519::DecodeSeedHex(priv_hex.c_str(), test_seed)) {
+                *out_err_code = "INVALID_ARG";
+                *out_err_msg =
+                    "private_key_hex 必须是合法的 64 位十六进制 Ed25519 私钥种子";
+                return false;
+            }
+            std::memset(cfg.qweather_private_key, 0, sizeof(cfg.qweather_private_key));
+            std::memcpy(cfg.qweather_private_key, priv_hex.data(), 64);
+        }
+
+        if (!cfg.IsWeatherActivated()) {
+            *out_err_code = "INVALID_ARG";
+            *out_err_msg =
+                "和风天气 JWT 认证需要完整配置 api_host、developer_id (iss)、project_id (sub)、key_id (kid) 与 Ed25519 私钥";
+            return false;
+        }
+
+        const esp_err_t save_err = host_.save_and_apply_config(cfg);
+        if (save_err != ESP_OK) {
+            *out_err_code = "NVS_WRITE_FAILED";
+            *out_err_msg = esp_err_to_name(save_err);
+            return false;
+        }
+
+        std::string msg = "QWeather JWT activated";
+        const bool sync_now = JsonBool(params, "sync_now", true);
+        if (sync_now && host_.run_network_refresh) {
+            const bool keep_wifi = (transport == Note4CliTransportKind::kWifi);
+            // Sync time + weather if system clock isn't valid yet so JWT iat/exp is accurate.
+            const std::string target =
+                (static_cast<int64_t>(std::time(nullptr)) < 1700000000LL)
+                    ? "all"
+                    : "weather";
+            const Note4CliRefreshResult r =
+                host_.run_network_refresh(target, true, keep_wifi);
+            if (r.status == "ok" && r.has_weather_summary) {
+                msg = "weather synced: " + r.weather_summary;
+            } else if (!r.message.empty()) {
+                msg = r.message;
+            } else {
+                msg = "sync status: " + r.status;
+            }
+        }
+
+        *out_result = build_weather_config_json(cfg, msg.c_str());
+        return true;
+    }
+
+    // ---- 23. weather.config.clear ----
+    if (method == "weather.config.clear") {
+        if (!host_.get_config || !host_.save_and_apply_config) {
+            *out_err_code = "NOT_READY";
+            *out_err_msg = "config callbacks unavailable";
+            return false;
+        }
+        Note4Config cfg = host_.get_config();
+        std::memset(cfg.qweather_api_host, 0, sizeof(cfg.qweather_api_host));
+        std::memset(cfg.qweather_developer_id, 0,
+                    sizeof(cfg.qweather_developer_id));
+        std::memset(cfg.qweather_project_id, 0, sizeof(cfg.qweather_project_id));
+        std::memset(cfg.qweather_key_id, 0, sizeof(cfg.qweather_key_id));
+        std::memset(cfg.qweather_private_key, 0, sizeof(cfg.qweather_private_key));
+        const esp_err_t save_err = host_.save_and_apply_config(cfg);
+        if (save_err != ESP_OK) {
+            *out_err_code = "NVS_WRITE_FAILED";
+            *out_err_msg = esp_err_to_name(save_err);
+            return false;
+        }
+        *out_result = build_weather_config_json(
+            cfg, "QWeather JWT credentials cleared (weather disabled)");
         return true;
     }
 

@@ -52,7 +52,7 @@ esp_err_t Note4CliUsb::Start() {
                            &pm_no_ls_lock_);
     }
 #endif
-    if (xTaskCreate(RxTaskEntry, "note4_cli_usb", 12288, this, 4, &task_) !=
+    if (xTaskCreate(RxTaskEntry, "note4_cli_usb", 10240, this, 4, &task_) !=
         pdPASS) {
         running_.store(false, std::memory_order_release);
         task_running_.store(false, std::memory_order_release);

@@ -6,6 +6,8 @@
 #include <cstring>
 
 #include "driver/usb_serial_jtag.h"
+#include "esp_heap_caps.h"
+#include "freertos/idf_additions.h"
 
 namespace {
 
@@ -13,6 +15,18 @@ std::atomic<Note4CliLogHub*> g_active_log_hub{nullptr};
 // Simple per-task re-entrancy guard (avoids deadlock/log storm if logging
 // happens while inside HandleVprintf or a log sink).
 std::atomic<TaskHandle_t> g_in_vprintf_task{nullptr};
+
+void CopySlotLine(char* dst, const char* data, size_t len) {
+    const size_t max_copy = Note4CliLogHub::kMaxLineBytes - 2;
+    size_t copy_len = std::min(len, max_copy);
+    if (copy_len > 0) {
+        std::memcpy(dst, data, copy_len);
+    }
+    if (copy_len == 0 || dst[copy_len - 1] != '\n') {
+        dst[copy_len++] = '\n';
+    }
+    dst[copy_len] = '\0';
+}
 
 }  // namespace
 
@@ -23,6 +37,28 @@ esp_err_t Note4CliLogHub::Start() {
         return ESP_OK;
     }
 
+    if (ring_buf_ == nullptr) {
+        ring_buf_ = static_cast<char*>(heap_caps_calloc_prefer(
+            kMaxRingLines * kMaxLineBytes, 1, 2,
+            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_8BIT));
+    }
+    if (pending_buf_ == nullptr) {
+        pending_buf_ = static_cast<char*>(heap_caps_calloc_prefer(
+            kMaxPendingQueue * kMaxLineBytes, 1, 2,
+            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_8BIT));
+    }
+    if (ring_buf_ == nullptr || pending_buf_ == nullptr) {
+        if (ring_buf_ != nullptr) {
+            heap_caps_free(ring_buf_);
+            ring_buf_ = nullptr;
+        }
+        if (pending_buf_ != nullptr) {
+            heap_caps_free(pending_buf_);
+            pending_buf_ = nullptr;
+        }
+        return ESP_ERR_NO_MEM;
+    }
+
     notify_sem_ = xSemaphoreCreateBinary();
     if (notify_sem_ == nullptr) {
         return ESP_ERR_NO_MEM;
@@ -30,8 +66,9 @@ esp_err_t Note4CliLogHub::Start() {
 
     running_.store(true, std::memory_order_release);
     task_running_.store(true, std::memory_order_release);
-    if (xTaskCreate(DispatchTaskEntry, "note4_loghub", 4096, this, 3, &task_) !=
-        pdPASS) {
+    if (xTaskCreateWithCaps(DispatchTaskEntry, "note4_loghub", 4096, this, 3,
+                            &task_,
+                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
         running_.store(false, std::memory_order_release);
         task_running_.store(false, std::memory_order_release);
         vSemaphoreDelete(notify_sem_);
@@ -62,10 +99,27 @@ void Note4CliLogHub::Stop() {
          ++i) {
         vTaskDelay(pdMS_TO_TICKS(10));
     }
-    if (!task_running_.load(std::memory_order_acquire) &&
-        notify_sem_ != nullptr) {
-        vSemaphoreDelete(notify_sem_);
-        notify_sem_ = nullptr;
+    if (!task_running_.load(std::memory_order_acquire)) {
+        if (task_ != nullptr) {
+            vTaskDeleteWithCaps(task_);
+            task_ = nullptr;
+        }
+        if (notify_sem_ != nullptr) {
+            vSemaphoreDelete(notify_sem_);
+            notify_sem_ = nullptr;
+        }
+        if (ring_buf_ != nullptr) {
+            heap_caps_free(ring_buf_);
+            ring_buf_ = nullptr;
+        }
+        if (pending_buf_ != nullptr) {
+            heap_caps_free(pending_buf_);
+            pending_buf_ = nullptr;
+        }
+        ring_head_ = 0;
+        ring_count_ = 0;
+        pending_head_ = 0;
+        pending_count_ = 0;
     }
 }
 
@@ -103,14 +157,15 @@ void Note4CliLogHub::WriteConsoleAtomic(const char* data, size_t len) {
 std::vector<std::string> Note4CliLogHub::GetTailLines(size_t tail) const {
     std::lock_guard<std::mutex> lock(ring_mutex_);
     std::vector<std::string> out;
-    if (tail == 0 || ring_.empty()) {
+    if (tail == 0 || ring_count_ == 0 || ring_buf_ == nullptr) {
         return out;
     }
-    const size_t take = std::min(tail, ring_.size());
-    const size_t start = ring_.size() - take;
+    const size_t take = std::min(tail, ring_count_);
+    const size_t skip = ring_count_ - take;
     out.reserve(take);
-    for (size_t i = start; i < ring_.size(); ++i) {
-        out.push_back(ring_[i]);
+    for (size_t i = 0; i < take; ++i) {
+        const size_t slot = (ring_head_ + skip + i) % kMaxRingLines;
+        out.emplace_back(ring_buf_ + slot * kMaxLineBytes);
     }
     return out;
 }
@@ -197,32 +252,37 @@ int Note4CliLogHub::HandleVprintf(const char* fmt, va_list args) {
         g_in_vprintf_task.store(nullptr, std::memory_order_release);
     }
 
-    // 2. Append to ring buffer and signal async fan-out task.
+    // 2. Append to PSRAM ring buffer and signal async fan-out task.
     //    Avoid log amplification storm if DispatchTask itself logs an error.
     if (running_.load(std::memory_order_acquire) && cur_task != task_) {
-        std::string line(buf, actual_len);
-        if (line.back() != '\n') {
-            line.push_back('\n');
-        }
-        PushLine(line);
+        PushLine(buf, actual_len);
     }
     return n;
 }
 
-void Note4CliLogHub::PushLine(const std::string& line) {
+void Note4CliLogHub::PushLine(const char* data, size_t len) {
     const bool has_listeners =
         live_subscribers_.load(std::memory_order_acquire) > 0;
     {
         std::lock_guard<std::mutex> lock(ring_mutex_);
-        ring_.push_back(line);
-        while (ring_.size() > kMaxRingLines) {
-            ring_.pop_front();
-        }
-        if (has_listeners) {
-            if (pending_.size() >= kMaxPendingQueue) {
-                pending_.pop_front();
+        if (ring_buf_ != nullptr) {
+            const size_t slot = (ring_head_ + ring_count_) % kMaxRingLines;
+            CopySlotLine(ring_buf_ + slot * kMaxLineBytes, data, len);
+            if (ring_count_ < kMaxRingLines) {
+                ++ring_count_;
+            } else {
+                ring_head_ = (ring_head_ + 1) % kMaxRingLines;
             }
-            pending_.push_back(line);
+        }
+        if (has_listeners && pending_buf_ != nullptr) {
+            const size_t slot =
+                (pending_head_ + pending_count_) % kMaxPendingQueue;
+            CopySlotLine(pending_buf_ + slot * kMaxLineBytes, data, len);
+            if (pending_count_ < kMaxPendingQueue) {
+                ++pending_count_;
+            } else {
+                pending_head_ = (pending_head_ + 1) % kMaxPendingQueue;
+            }
         }
     }
     if (has_listeners && notify_sem_ != nullptr) {
@@ -233,9 +293,8 @@ void Note4CliLogHub::PushLine(const std::string& line) {
 void Note4CliLogHub::DispatchTaskEntry(void* arg) {
     auto* self = static_cast<Note4CliLogHub*>(arg);
     self->DispatchLoop();
-    self->task_ = nullptr;
     self->task_running_.store(false, std::memory_order_release);
-    vTaskDelete(nullptr);
+    vTaskSuspend(nullptr);
 }
 
 void Note4CliLogHub::DispatchLoop() {
@@ -245,11 +304,12 @@ void Note4CliLogHub::DispatchLoop() {
             std::string line;
             {
                 std::lock_guard<std::mutex> lock(ring_mutex_);
-                if (pending_.empty()) {
+                if (pending_count_ == 0 || pending_buf_ == nullptr) {
                     break;
                 }
-                line = std::move(pending_.front());
-                pending_.pop_front();
+                line.assign(pending_buf_ + pending_head_ * kMaxLineBytes);
+                pending_head_ = (pending_head_ + 1) % kMaxPendingQueue;
+                --pending_count_;
             }
 
             std::vector<LogSinkFn> sinks_copy;

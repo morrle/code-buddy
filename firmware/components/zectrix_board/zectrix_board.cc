@@ -7,9 +7,11 @@
 #include "driver/gpio.h"
 #include "es8311_audio_codec.h"
 #include "esp_adc/adc_cali_scheme.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_sleep.h"
 #include "esp_timer.h"
+#include "freertos/idf_additions.h"
 #include "freertos/task.h"
 #include "rtc_pcf8563.h"
 #include "zectrix_board_config.h"
@@ -207,8 +209,9 @@ esp_err_t ZectrixBoard::Init() {
     if (button_queue_ == nullptr) {
         return ESP_ERR_NO_MEM;
     }
-    if (xTaskCreate(ButtonTaskEntry, "zectrix_buttons", 3072, this, 5,
-                    &button_task_) != pdPASS) {
+    if (xTaskCreateWithCaps(ButtonTaskEntry, "zectrix_buttons", 3072, this, 5,
+                            &button_task_,
+                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
         button_task_ = nullptr;
         return ESP_ERR_NO_MEM;
     }
