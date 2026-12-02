@@ -5,6 +5,7 @@
 #include <cstring>
 
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "note4_font.h"
@@ -454,13 +455,8 @@ bool Note4SettingsUi::RunSoundMenu(Note4Config* config,
         if (res == MenuResult::kShutdown) return true;
 
         if (sel == 0) {
-            config->volume =
-                (config->volume >= 100)
-                    ? 0
-                    : static_cast<uint8_t>(std::min<int>(100, config->volume + 10));
-            if (cb.on_config_changed) cb.on_config_changed(*config);
-            if (cb.on_volume_preview && config->volume > 0) {
-                cb.on_volume_preview(config->volume);
+            if (RunVolumeOverlay(config, cb)) {
+                return true;
             }
         } else if (sel == 1) {
             config->hourly_chime = !config->hourly_chime;
@@ -471,6 +467,164 @@ bool Note4SettingsUi::RunSoundMenu(Note4Config* config,
             }
         }
     }
+}
+
+bool Note4SettingsUi::RunVolumeOverlay(Note4Config* config,
+                                       const Note4SettingsCallbacks& cb) {
+    if (config == nullptr || canvas_ == nullptr) {
+        return false;
+    }
+
+    constexpr Note4Rect kBox = {48, 72, 304, 152};
+    constexpr Note4Rect kRefreshRect = {48, 72, 312, 160};
+    constexpr int64_t kIdleTimeoutUs = 1800000LL;  // 1.8s idle auto-hide
+
+    const uint8_t initial_volume = config->volume;
+
+    auto draw_overlay = [&](uint8_t volume) {
+        canvas_->SetGlobalBold(config->global_bold);
+
+        // 3px drop shadow + crisp double border matching official modal style
+        canvas_->FillRect(kBox.x + 3, kBox.y + 3, kBox.width, kBox.height, true);
+        canvas_->FillRect(kBox.x, kBox.y, kBox.width, kBox.height, false);
+        canvas_->Rect(kBox.x, kBox.y, kBox.width, kBox.height, true);
+        canvas_->Rect(kBox.x + 1, kBox.y + 1, kBox.width - 2, kBox.height - 2,
+                      true);
+
+        // Inverted header strip
+        canvas_->FillRect(kBox.x + 2, kBox.y + 2, kBox.width - 4, 26, true);
+        canvas_->TextUtf8Centered(kBox.x + kBox.width / 2, kBox.y + 7,
+                                  "音量调节", Note4FontZh14(), false);
+
+        // Large centered percentage readout: Temp42 digits + baseline-aligned '%'
+        char num_buf[8] = {};
+        std::snprintf(num_buf, sizeof(num_buf), "%u",
+                      static_cast<unsigned>(volume));
+        const int num_w = canvas_->MeasureUtf8(num_buf, Note4FontTemp42());
+        const int pct_w = canvas_->MeasureUtf8("%", Note4FontNum15());
+        const int total_w = num_w + 3 + pct_w;
+        const int num_x = kBox.x + (kBox.width - total_w) / 2;
+        const int num_y = kBox.y + 38;
+        canvas_->TextUtf8(num_x, num_y, num_buf, Note4FontTemp42(), true);
+        canvas_->TextUtf8(num_x + num_w + 3, num_y + 22, "%", Note4FontNum15(),
+                          true);
+
+        // 10-segment visual bar (each block = 10%, total width 10*22 + 9*4 = 256)
+        constexpr int kSegments = 10;
+        constexpr int kSegW = 22;
+        constexpr int kSegH = 14;
+        constexpr int kSegGap = 4;
+        const int bar_x = kBox.x + 24;
+        const int bar_y = kBox.y + 92;
+        for (int i = 0; i < kSegments; ++i) {
+            const int sx = bar_x + i * (kSegW + kSegGap);
+            const bool filled = (i * 10) < static_cast<int>(volume);
+            if (filled) {
+                canvas_->FillRoundRect(sx, bar_y, kSegW, kSegH, 2, true);
+            } else {
+                canvas_->RoundRect(sx, bar_y, kSegW, kSegH, 2, true);
+            }
+        }
+
+        // Key-operation hint footer inside the floating layer: 按 [↑] / [↓] 键调整音量
+        canvas_->HLine(kBox.x + 14, kBox.y + 118, kBox.width - 28, true);
+        constexpr int kArrowW = 7;
+        constexpr int kArrowH = 9;
+        constexpr uint32_t kArrowUp[kArrowH] = {
+            0x08, 0x1C, 0x3E, 0x7F, 0x08, 0x08, 0x08, 0x08, 0x08,
+        };
+        constexpr uint32_t kArrowDown[kArrowH] = {
+            0x08, 0x08, 0x08, 0x08, 0x08, 0x7F, 0x3E, 0x1C, 0x08,
+        };
+        const int w_prefix = canvas_->MeasureUtf8("按 ", Note4FontZh12());
+        const int w_sep = canvas_->MeasureUtf8(" / ", Note4FontZh12());
+        const int w_suffix =
+            canvas_->MeasureUtf8(" 键调整音量", Note4FontZh12());
+        const int total_hint_w =
+            w_prefix + kArrowW + w_sep + kArrowW + w_suffix;
+        int cur_x = kBox.x + (kBox.width - total_hint_w) / 2;
+        const int hint_y = kBox.y + 127;
+
+        canvas_->TextUtf8(cur_x, hint_y, "按 ", Note4FontZh12(), true);
+        cur_x += w_prefix;
+        canvas_->DrawMask32(cur_x, hint_y + 3, kArrowW, kArrowH, kArrowUp,
+                            true);
+        cur_x += kArrowW;
+        canvas_->TextUtf8(cur_x, hint_y, " / ", Note4FontZh12(), true);
+        cur_x += w_sep;
+        canvas_->DrawMask32(cur_x, hint_y + 3, kArrowW, kArrowH, kArrowDown,
+                            true);
+        cur_x += kArrowW;
+        canvas_->TextUtf8(cur_x, hint_y, " 键调整音量", Note4FontZh12(), true);
+    };
+
+    draw_overlay(config->volume);
+    PushPartial(kRefreshRect);
+
+    bool shutdown_req = false;
+    int64_t deadline_us = esp_timer_get_time() + kIdleTimeoutUs;
+
+    while (true) {
+        const int64_t now_us = esp_timer_get_time();
+        if (now_us >= deadline_us) {
+            break;
+        }
+        const int64_t rem_ms =
+            std::max<int64_t>(1, (deadline_us - now_us + 999LL) / 1000LL);
+        const TickType_t wait_ticks = std::max<TickType_t>(
+            1, pdMS_TO_TICKS(static_cast<uint32_t>(rem_ms)));
+        ZectrixButtonEvent evt;
+        if (board_ == nullptr || !board_->WaitButton(&evt, wait_ticks)) {
+            // Either idle timeout expired or an unrelated WakeWait() fired;
+            // re-check wall clock at top of loop.
+            continue;
+        }
+
+        if (evt.button == ZectrixButton::kUpDown &&
+            evt.action == ZectrixButtonAction::kLongPress) {
+            shutdown_req = true;
+            break;
+        }
+        if ((evt.button == ZectrixButton::kUp ||
+             evt.button == ZectrixButton::kOk) &&
+            evt.action == ZectrixButtonAction::kLongPress) {
+            break;
+        }
+        if (evt.action != ZectrixButtonAction::kClick) {
+            continue;
+        }
+        if (evt.button == ZectrixButton::kOk) {
+            break;
+        }
+
+        if (evt.button == ZectrixButton::kUp ||
+            evt.button == ZectrixButton::kDown) {
+            const int cur = static_cast<int>(config->volume);
+            int next = cur;
+            if (evt.button == ZectrixButton::kUp) {
+                next = std::min(100, (cur / 10) * 10 + 10);
+            } else {
+                next = (cur % 10 != 0) ? (cur / 10) * 10 : std::max(0, cur - 10);
+            }
+
+            if (next != cur) {
+                config->volume = static_cast<uint8_t>(next);
+                draw_overlay(config->volume);
+                PushPartial(kRefreshRect);
+                if (cb.on_volume_preview && config->volume > 0) {
+                    cb.on_volume_preview(config->volume);
+                }
+            }
+            // Reset idle countdown after refresh & preview finish so user
+            // always gets a full 1.8s window after the last button press.
+            deadline_us = esp_timer_get_time() + kIdleTimeoutUs;
+        }
+    }
+
+    if (config->volume != initial_volume && cb.on_config_changed) {
+        cb.on_config_changed(*config);
+    }
+    return shutdown_req;
 }
 
 bool Note4SettingsUi::RunDisplayMenu(Note4Config* config,

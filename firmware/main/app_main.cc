@@ -1097,7 +1097,7 @@ private:
 
     void ApplyRuntimeConfig() {
         const Note4Config cfg = GetConfigCopy();
-        board_.SetPowerLed(cfg.led_enabled);
+        board_.SetLedEnabled(cfg.led_enabled);
         esp_log_level_set("*", cfg.log_enabled ? ESP_LOG_INFO : ESP_LOG_ERROR);
 
         if (cfg.wifi_mode == Note4WifiMode::kOffline ||
@@ -1321,6 +1321,7 @@ private:
         wifi_.Disconnect();
         board_.ShutdownAudio();
         page_manager_.ClearDisplay();
+        board_.SetLedEnabled(false);
         board_.SetPowerLed(false);
         board_.SetAuxI2cPower(false);
         vTaskDelay(pdMS_TO_TICKS(100));

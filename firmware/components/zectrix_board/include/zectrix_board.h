@@ -59,6 +59,11 @@ public:
     i2c_master_bus_handle_t i2c_bus() const { return i2c_bus_; }
 
     ZectrixPowerSnapshot ReadPowerSnapshot();
+    // Master enable switch from Settings ("LED 指示灯"). When disabled, the
+    // physical LED is forced off and cannot be turned on by charging or callers.
+    void SetLedEnabled(bool enabled);
+    bool IsLedEnabled() const;
+    // Request power LED on/off from application modules (gated by SetLedEnabled).
     void SetPowerLed(bool on);
     void SetAuxI2cPower(bool on);
     void CutBatteryPower();
@@ -83,15 +88,24 @@ private:
     esp_err_t InitI2c();
     void InitBatteryAdc();
     bool ReadBatteryVoltageMv(uint16_t* voltage_mv);
+    void SetChargeLedState(bool on);
+    void ApplyPowerLedLocked();
 
     mutable std::mutex power_mutex_;
     mutable std::mutex audio_mutex_;
+    mutable std::mutex led_mutex_;
     i2c_master_bus_handle_t i2c_bus_ = nullptr;
     adc_oneshot_unit_handle_t adc_handle_ = nullptr;
     adc_cali_handle_t adc_cali_ = nullptr;
     QueueHandle_t button_queue_ = nullptr;
     TaskHandle_t button_task_ = nullptr;
     bool button_isr_installed_ = false;
+    bool charge_isr_installed_ = false;
+    bool led_master_enabled_ = false;
+    bool led_charge_on_ = false;
+    bool led_user_on_ = false;
+    bool led_physical_on_ = false;
+    bool led_initialized_ = false;
     std::unique_ptr<RtcPcf8563> rtc_;
     std::unique_ptr<AudioCodec> audio_;
     ChargeStatus charge_status_;

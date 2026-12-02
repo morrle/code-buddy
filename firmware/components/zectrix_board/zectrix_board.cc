@@ -21,6 +21,7 @@ namespace {
 constexpr char kTag[] = "zectrix_board";
 constexpr TickType_t kButtonPoll = pdMS_TO_TICKS(20);
 constexpr TickType_t kButtonDebounce = pdMS_TO_TICKS(40);
+constexpr TickType_t kChargeOffDebounce = pdMS_TO_TICKS(60);
 constexpr TickType_t kUpLongPress = pdMS_TO_TICKS(1500);
 constexpr TickType_t kDownLongPress = pdMS_TO_TICKS(1500);
 constexpr TickType_t kOkLongPress = pdMS_TO_TICKS(1500);
@@ -71,6 +72,15 @@ extern "C" void BoardI2cForcePowerOn() {
 ZectrixBoard::ZectrixBoard() = default;
 
 ZectrixBoard::~ZectrixBoard() {
+    if (charge_isr_installed_) {
+        gpio_intr_disable(CHARGE_DETECT_GPIO);
+        gpio_intr_disable(CHARGE_FULL_GPIO);
+        gpio_wakeup_disable(CHARGE_DETECT_GPIO);
+        gpio_wakeup_disable(CHARGE_FULL_GPIO);
+        gpio_isr_handler_remove(CHARGE_DETECT_GPIO);
+        gpio_isr_handler_remove(CHARGE_FULL_GPIO);
+        charge_isr_installed_ = false;
+    }
     if (button_isr_installed_) {
         for (const auto& def : kButtons) {
             gpio_isr_handler_remove(def.gpio);
@@ -210,15 +220,20 @@ esp_err_t ZectrixBoard::Init() {
     if (button_queue_ == nullptr) {
         return ESP_ERR_NO_MEM;
     }
-    if (xTaskCreateWithCaps(ButtonTaskEntry, "zectrix_buttons", 3072, this, 5,
-                            &button_task_,
-                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
-        button_task_ = nullptr;
-        return ESP_ERR_NO_MEM;
-    }
 
-    // Attach level-triggered GPIO interrupts + light-sleep GPIO wakeup so
-    // ButtonTask sleeps cleanly in light sleep and wakes in <1ms on any press.
+    InitBatteryAdc();
+    const int64_t now_ms = esp_timer_get_time() / 1000;
+    charge_status_.Init(CHARGE_DETECT_GPIO, CHARGE_FULL_GPIO, now_ms);
+    ReadPowerSnapshot();
+
+    const bool initial_charge_active =
+        gpio_get_level(CHARGE_DETECT_GPIO) == CHARGE_DETECT_CHARGING_LEVEL;
+    const bool initial_full_active = gpio_get_level(CHARGE_FULL_GPIO) == 1;
+    SetChargeLedState(initial_charge_active != initial_full_active);
+
+    // Attach level-triggered GPIO interrupts + light-sleep GPIO wakeup for
+    // buttons and charger status pins so ButtonTask sleeps cleanly in light
+    // sleep and wakes in <1ms on any press or USB plug/unplug transition.
     const esp_err_t isr_err = gpio_install_isr_service(0);
     if (isr_err == ESP_OK || isr_err == ESP_ERR_INVALID_STATE) {
         bool all_ok = true;
@@ -230,14 +245,30 @@ esp_err_t ZectrixBoard::Init() {
             gpio_intr_disable(def.gpio);
             gpio_wakeup_enable(def.gpio, GPIO_INTR_LOW_LEVEL);
         }
+        bool charge_ok = true;
+        if (gpio_isr_handler_add(CHARGE_DETECT_GPIO,
+                                 &ZectrixBoard::ButtonIsrHandler,
+                                 this) != ESP_OK) {
+            charge_ok = false;
+        }
+        if (gpio_isr_handler_add(CHARGE_FULL_GPIO,
+                                 &ZectrixBoard::ButtonIsrHandler,
+                                 this) != ESP_OK) {
+            charge_ok = false;
+        }
+        gpio_intr_disable(CHARGE_DETECT_GPIO);
+        gpio_intr_disable(CHARGE_FULL_GPIO);
         esp_sleep_enable_gpio_wakeup();
         button_isr_installed_ = all_ok;
+        charge_isr_installed_ = charge_ok;
     }
 
-    InitBatteryAdc();
-    const int64_t now_ms = esp_timer_get_time() / 1000;
-    charge_status_.Init(CHARGE_DETECT_GPIO, CHARGE_FULL_GPIO, now_ms);
-    ReadPowerSnapshot();
+    if (xTaskCreateWithCaps(ButtonTaskEntry, "zectrix_buttons", 3072, this, 5,
+                            &button_task_,
+                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        button_task_ = nullptr;
+        return ESP_ERR_NO_MEM;
+    }
 
     err = InitI2c();
     if (err != ESP_OK) {
@@ -263,9 +294,13 @@ void ZectrixBoard::ButtonIsrHandler(void* arg) {
         return;
     }
     // Disable level-triggered interrupts immediately until ButtonTask finishes
-    // handling the press and returns to idle sleep (prevents interrupt storms).
+    // handling the event and returns to idle sleep (prevents interrupt storms).
     for (const auto& def : kButtons) {
         gpio_intr_disable(def.gpio);
+    }
+    if (self->charge_isr_installed_) {
+        gpio_intr_disable(CHARGE_DETECT_GPIO);
+        gpio_intr_disable(CHARGE_FULL_GPIO);
     }
     BaseType_t hp_woken = pdFALSE;
     vTaskNotifyGiveFromISR(self->button_task_, &hp_woken);
@@ -289,6 +324,19 @@ void ZectrixBoard::ButtonTask() {
         states[i].armed = level != 0;
     }
 
+    auto read_charge_led_raw = []() -> bool {
+        const bool charge_active =
+            gpio_get_level(CHARGE_DETECT_GPIO) == CHARGE_DETECT_CHARGING_LEVEL;
+        const bool full_active = gpio_get_level(CHARGE_FULL_GPIO) == 1;
+        // Steady ON while charging or full; OFF when unplugged or charger fault.
+        return charge_active != full_active;
+    };
+
+    bool charge_led_on = read_charge_led_raw();
+    bool charge_off_pending = false;
+    TickType_t charge_off_since = start;
+    SetChargeLedState(charge_led_on);
+
     bool combo_active = false;
     bool combo_long_sent = false;
     TickType_t combo_pressed_at = 0;
@@ -296,6 +344,27 @@ void ZectrixBoard::ButtonTask() {
     while (true) {
         const TickType_t now = xTaskGetTickCount();
         bool any_active = false;
+
+        const bool raw_charge_led = read_charge_led_raw();
+        if (raw_charge_led) {
+            charge_off_pending = false;
+            if (!charge_led_on) {
+                charge_led_on = true;
+                SetChargeLedState(true);
+            }
+        } else if (charge_led_on) {
+            if (!charge_off_pending) {
+                charge_off_pending = true;
+                charge_off_since = now;
+            } else if ((now - charge_off_since) >= kChargeOffDebounce) {
+                charge_led_on = false;
+                charge_off_pending = false;
+                SetChargeLedState(false);
+            }
+        }
+        if (charge_off_pending) {
+            any_active = true;
+        }
         for (size_t i = 0; i < kButtons.size(); ++i) {
             ButtonState& state = states[i];
             const ButtonDefinition& definition = kButtons[i];
@@ -427,11 +496,47 @@ void ZectrixBoard::ButtonTask() {
                 vTaskDelay(kButtonPoll);
                 continue;
             }
+            const int detect_lvl = gpio_get_level(CHARGE_DETECT_GPIO);
+            const int full_lvl = gpio_get_level(CHARGE_FULL_GPIO);
+            const bool charge_now =
+                ((detect_lvl == CHARGE_DETECT_CHARGING_LEVEL) !=
+                 (full_lvl == 1));
+            if (charge_now != charge_led_on) {
+                vTaskDelay(kButtonPoll);
+                continue;
+            }
+            if (charge_isr_installed_) {
+                const gpio_int_type_t detect_intr =
+                    (detect_lvl == 0) ? GPIO_INTR_HIGH_LEVEL
+                                      : GPIO_INTR_LOW_LEVEL;
+                const gpio_int_type_t full_intr =
+                    (full_lvl == 0) ? GPIO_INTR_HIGH_LEVEL
+                                    : GPIO_INTR_LOW_LEVEL;
+                gpio_set_intr_type(CHARGE_DETECT_GPIO, detect_intr);
+                gpio_wakeup_enable(CHARGE_DETECT_GPIO, detect_intr);
+                gpio_set_intr_type(CHARGE_FULL_GPIO, full_intr);
+                gpio_wakeup_enable(CHARGE_FULL_GPIO, full_intr);
+                if (gpio_get_level(CHARGE_DETECT_GPIO) != detect_lvl ||
+                    gpio_get_level(CHARGE_FULL_GPIO) != full_lvl) {
+                    vTaskDelay(kButtonPoll);
+                    continue;
+                }
+            }
             for (const auto& def : kButtons) {
                 gpio_intr_enable(def.gpio);
             }
-            // Sleep until any button low-level ISR/light-sleep wakeup fires (10s fallback).
+            if (charge_isr_installed_) {
+                gpio_intr_enable(CHARGE_DETECT_GPIO);
+                gpio_intr_enable(CHARGE_FULL_GPIO);
+            }
+            // Sleep until any button press or USB charge pin change wakes us (<1ms).
             ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(10000));
+            if (charge_isr_installed_) {
+                gpio_intr_disable(CHARGE_DETECT_GPIO);
+                gpio_intr_disable(CHARGE_FULL_GPIO);
+                gpio_wakeup_disable(CHARGE_DETECT_GPIO);
+                gpio_wakeup_disable(CHARGE_FULL_GPIO);
+            }
             for (const auto& def : kButtons) {
                 gpio_intr_disable(def.gpio);
             }
@@ -553,10 +658,40 @@ ZectrixPowerSnapshot ZectrixBoard::ReadPowerSnapshot() {
     return result;
 }
 
+void ZectrixBoard::SetLedEnabled(bool enabled) {
+    std::lock_guard<std::mutex> lock(led_mutex_);
+    led_master_enabled_ = enabled;
+    ApplyPowerLedLocked();
+}
+
+bool ZectrixBoard::IsLedEnabled() const {
+    std::lock_guard<std::mutex> lock(led_mutex_);
+    return led_master_enabled_;
+}
+
 void ZectrixBoard::SetPowerLed(bool on) {
+    std::lock_guard<std::mutex> lock(led_mutex_);
+    led_user_on_ = on;
+    ApplyPowerLedLocked();
+}
+
+void ZectrixBoard::SetChargeLedState(bool on) {
+    std::lock_guard<std::mutex> lock(led_mutex_);
+    led_charge_on_ = on;
+    ApplyPowerLedLocked();
+}
+
+void ZectrixBoard::ApplyPowerLedLocked() {
+    const bool physical_on =
+        led_master_enabled_ && (led_charge_on_ || led_user_on_);
+    if (led_initialized_ && physical_on == led_physical_on_) {
+        return;
+    }
     gpio_hold_dis(ZECTRIX_POWER_LED);
-    gpio_set_level(ZECTRIX_POWER_LED, on ? 0 : 1);
+    gpio_set_level(ZECTRIX_POWER_LED, physical_on ? 0 : 1);
     gpio_hold_en(ZECTRIX_POWER_LED);
+    led_physical_on_ = physical_on;
+    led_initialized_ = true;
 }
 
 void ZectrixBoard::SetAuxI2cPower(bool on) {

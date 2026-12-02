@@ -61,7 +61,7 @@ struct Note4Config {
     uint16_t refresh_interval_min = kDefaultRefreshIntervalMin;  // 同步周期(分钟)
 
     // 5. 系统维护 (System Maintenance)
-    bool led_enabled = false;       // LED 指示灯
+    bool led_enabled = true;        // LED 指示灯总开关（开启后充电等模块方可点亮）
     bool log_enabled = true;        // 日志采集
 };
 

@@ -110,6 +110,7 @@ private:
                                    bool global_bold);
 
     bool RunSoundMenu(Note4Config* config, const Note4SettingsCallbacks& cb);
+    bool RunVolumeOverlay(Note4Config* config, const Note4SettingsCallbacks& cb);
     bool RunDisplayMenu(Note4Config* config, const Note4SettingsCallbacks& cb);
     bool RunVisiblePagesMenu(Note4Config* config, const Note4SettingsCallbacks& cb);
     bool RunTimeWeatherMenu(Note4Config* config, const Note4SettingsCallbacks& cb);
