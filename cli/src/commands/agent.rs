@@ -121,7 +121,7 @@ impl TaskStatus {
     }
 
     fn is_filled_pill(self) -> bool {
-        matches!(self, Self::Approval | Self::Confirm | Self::Error)
+        matches!(self, Self::Approval | Self::Confirm | Self::Error | Self::Done)
     }
 
     fn is_ticking(self) -> bool {
@@ -1952,9 +1952,25 @@ mod tests {
         assert_eq!(items[1]["status"], "confirm");
         assert_eq!(items[2]["status"], "error");
         assert_eq!(items[3]["status"], "running");
+        assert_eq!(items[0]["filled"], "1");
+        assert_eq!(items[1]["filled"], "1");
+        assert_eq!(items[2]["filled"], "1");
+        assert_eq!(items[3]["filled"], "0");
         assert_eq!(items[0]["ticking"], true);
         assert_eq!(items[2]["ticking"], false);
         assert_eq!(payload["vars"]["agent.summary_urgent"], "1");
+
+        hub.ingest_hook(
+            AgentKind::Zcode,
+            "Stop",
+            &json!({"session_id":"z1"}),
+        );
+        let payload2 = hub.build_device_payload("desktop2_agent", None, 90, true);
+        let items2 = payload2["items"].as_array().unwrap();
+        let done_item = items2.iter().find(|it| it["status"] == "done").unwrap();
+        assert_eq!(done_item["filled"], "1");
+        assert_eq!(done_item["urgent"], "0");
+        assert_eq!(done_item["ticking"], false);
     }
 
     #[test]

@@ -113,7 +113,7 @@ void SetError(std::string* out, const char* msg) {
 
 int64_t NowMonotonicUs() {
 #ifdef NOTE4_PLUGIN_HOST_BUILD
-    return 0;
+    return 1000000LL;
 #else
     return esp_timer_get_time();
 #endif
@@ -937,6 +937,19 @@ void Note4DesktopPlugin::BuildLiveVarsLocked(
             for (const auto& kv : item.fields) {
                 (*out)[prefix + kv.first] = kv.second;
             }
+            if (id_ == "desktop2_agent") {
+                auto st_it = item.fields.find("status");
+                if (st_it != item.fields.end()) {
+                    if (st_it->second == "approval" ||
+                        st_it->second == "confirm" ||
+                        st_it->second == "error" ||
+                        st_it->second == "done") {
+                        (*out)[prefix + "filled"] = "1";
+                    } else if (st_it->second == "running") {
+                        (*out)[prefix + "filled"] = "0";
+                    }
+                }
+            }
             if (item.has_elapsed) {
                 const uint64_t eff_sec =
                     static_cast<uint64_t>(item.elapsed_sec) +
@@ -1148,19 +1161,47 @@ void Note4DesktopPlugin::ExecuteDrawOp(
             auto f_it = vars.find(filled_var);
             filled = (f_it != vars.end()) && IsTruthy(f_it->second);
         }
-        const int w = canvas.MeasureUtf8(txt.c_str(), font) + 8;
-        const int h = font.line_height + 2;
+
+        const BundledAsset* icon = nullptr;
+        std::string icon_name = JsonStr(node, "icon", "");
+        const char* icon_var = JsonStr(node, "icon_var", "");
+        if (icon_var[0] != '\0') {
+            auto i_it = vars.find(icon_var);
+            if (i_it != vars.end() && !i_it->second.empty()) {
+                icon_name = std::string(JsonStr(node, "icon_prefix", "")) +
+                            i_it->second;
+            }
+        }
+        if (!icon_name.empty()) {
+            icon = FindAsset(icon_name.c_str());
+        }
+
+        const int pad_x = (icon != nullptr) ? 5 : 4;
+        const int icon_w = (icon != nullptr) ? icon->width : 0;
+        const int icon_gap = (icon != nullptr && !txt.empty()) ? 3 : 0;
+        const int text_w = canvas.MeasureUtf8(txt.c_str(), font);
+        const int w = pad_x + icon_w + icon_gap + text_w + pad_x;
+        const int h = std::max(font.line_height + 2,
+                               icon != nullptr ? (icon->height + 4) : 0);
         const int y = oy + JsonInt(node, "y");
         const int x = (cJSON_GetObjectItem(node, "right_x") != nullptr)
                           ? (ox + JsonInt(node, "right_x") - w)
                           : (ox + JsonInt(node, "x"));
+        const bool fg_black = !filled;
         if (filled) {
             canvas.FillRoundRect(x, y, w, h, 3, true);
-            canvas.TextUtf8(x + 4, y + 1, txt.c_str(), font, false);
         } else {
             canvas.RoundRect(x, y, w, h, 3, true);
-            canvas.TextUtf8(x + 4, y + 1, txt.c_str(), font, true);
         }
+        int cursor_x = x + pad_x;
+        if (icon != nullptr) {
+            const int icon_y = y + (h - icon->height) / 2;
+            canvas.DrawBitmap1bpp(cursor_x, icon_y, icon->width, icon->height,
+                                  icon->bitmap.data(), fg_black);
+            cursor_x += icon->width + icon_gap;
+        }
+        const int text_y = y + (h - font.line_height) / 2;
+        canvas.TextUtf8(cursor_x, text_y, txt.c_str(), font, fg_black);
     } else if (std::strcmp(op, "icon") == 0) {
         std::string icon_name = JsonStr(node, "name", "");
         const char* name_var = JsonStr(node, "name_var", "");

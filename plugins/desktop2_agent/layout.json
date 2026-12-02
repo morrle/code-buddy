@@ -79,8 +79,8 @@
                 ]
               },
               { "op": "icon", "name": "generic", "name_var": "item.0.agent", "x": 12, "y": 48 },
-              { "op": "text", "x": 44, "y": 41, "text": "{{item.0.title}}", "font": "zh14", "max_w": 276, "truncate": true },
-              { "op": "pill", "right_x": 390, "y": 41, "text": "{{item.0.status_label}}", "font": "zh12", "filled_var": "item.0.filled" },
+              { "op": "text", "x": 44, "y": 41, "text": "{{item.0.title}}", "font": "zh14", "max_w": 266, "truncate": true },
+              { "op": "pill", "right_x": 390, "y": 41, "text": "{{item.0.status_label}}", "font": "zh12", "filled_var": "item.0.filled", "icon_var": "item.0.status", "icon_prefix": "st_" },
               { "op": "text", "x": 44, "y": 64, "text": "{{item.0.detail}}", "font": "zh12", "max_w": 292, "truncate": true },
               { "op": "text", "x": 390, "y": 64, "text": "{{item.0.elapsed}}", "font": "zh12", "align": "right" }
             ]
@@ -108,8 +108,8 @@
                 ]
               },
               { "op": "icon", "name": "generic", "name_var": "item.1.agent", "x": 12, "y": 100 },
-              { "op": "text", "x": 44, "y": 93, "text": "{{item.1.title}}", "font": "zh14", "max_w": 276, "truncate": true },
-              { "op": "pill", "right_x": 390, "y": 93, "text": "{{item.1.status_label}}", "font": "zh12", "filled_var": "item.1.filled" },
+              { "op": "text", "x": 44, "y": 93, "text": "{{item.1.title}}", "font": "zh14", "max_w": 266, "truncate": true },
+              { "op": "pill", "right_x": 390, "y": 93, "text": "{{item.1.status_label}}", "font": "zh12", "filled_var": "item.1.filled", "icon_var": "item.1.status", "icon_prefix": "st_" },
               { "op": "text", "x": 44, "y": 116, "text": "{{item.1.detail}}", "font": "zh12", "max_w": 292, "truncate": true },
               { "op": "text", "x": 390, "y": 116, "text": "{{item.1.elapsed}}", "font": "zh12", "align": "right" }
             ]
@@ -137,8 +137,8 @@
                 ]
               },
               { "op": "icon", "name": "generic", "name_var": "item.2.agent", "x": 12, "y": 152 },
-              { "op": "text", "x": 44, "y": 145, "text": "{{item.2.title}}", "font": "zh14", "max_w": 276, "truncate": true },
-              { "op": "pill", "right_x": 390, "y": 145, "text": "{{item.2.status_label}}", "font": "zh12", "filled_var": "item.2.filled" },
+              { "op": "text", "x": 44, "y": 145, "text": "{{item.2.title}}", "font": "zh14", "max_w": 266, "truncate": true },
+              { "op": "pill", "right_x": 390, "y": 145, "text": "{{item.2.status_label}}", "font": "zh12", "filled_var": "item.2.filled", "icon_var": "item.2.status", "icon_prefix": "st_" },
               { "op": "text", "x": 44, "y": 168, "text": "{{item.2.detail}}", "font": "zh12", "max_w": 292, "truncate": true },
               { "op": "text", "x": 390, "y": 168, "text": "{{item.2.elapsed}}", "font": "zh12", "align": "right" }
             ]
@@ -166,8 +166,8 @@
                 ]
               },
               { "op": "icon", "name": "generic", "name_var": "item.3.agent", "x": 12, "y": 204 },
-              { "op": "text", "x": 44, "y": 197, "text": "{{item.3.title}}", "font": "zh14", "max_w": 276, "truncate": true },
-              { "op": "pill", "right_x": 390, "y": 197, "text": "{{item.3.status_label}}", "font": "zh12", "filled_var": "item.3.filled" },
+              { "op": "text", "x": 44, "y": 197, "text": "{{item.3.title}}", "font": "zh14", "max_w": 266, "truncate": true },
+              { "op": "pill", "right_x": 390, "y": 197, "text": "{{item.3.status_label}}", "font": "zh12", "filled_var": "item.3.filled", "icon_var": "item.3.status", "icon_prefix": "st_" },
               { "op": "text", "x": 44, "y": 220, "text": "{{item.3.detail}}", "font": "zh12", "max_w": 292, "truncate": true },
               { "op": "text", "x": 390, "y": 220, "text": "{{item.3.elapsed}}", "font": "zh12", "align": "right" }
             ]

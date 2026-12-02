@@ -48,8 +48,8 @@ A dedicated real-time monitor for AI coding agents running on your computer, tur
   - **Approval (`待审批`)**: Solid 4px left alert bar + inverted lock pill + top `! 需处理 N` summary badge when an agent requests permission (e.g. shell command / git push).
   - **Confirm (`待确认`)**: Solid 4px left alert bar + inverted `? 待确认` pill when the LLM asks a clarifying question waiting for your reply.
   - **Error (`异常中断`)**: Dashed left alert bar + inverted `× 异常中断` pill on tool failures, cancellations, or upstream errors.
-  - **Running (`执行中`)**: Outlined pill showing live step details and an on-device **15s local elapsed timer (`MM:SS`)** that ticks without spamming network pushes.
-  - **Done (`已完成`)**: Automatically pruned when total tasks exceed 12, or cleared anytime with a **double-click on `OK`** (synced back to the local Hub).
+  - **Running (`执行中`)**: Outlined `▶ 执行中` pill showing live step details and an on-device **15s local elapsed timer (`1h2m3s` / `3m10s` / `42s`)** that ticks without spamming network pushes.
+  - **Done (`已完成`)**: Inverted `✓ 已完成` pill; automatically pruned when total tasks exceed 12, or cleared anytime with a **double-click on `OK`** (synced back to the local Hub).
 - **Multi-Page Pagination & Smart Truncation**: Displays 4 tasks per page (up to 16 tasks / 4 pages). Short-press `UP` / `DOWN` to flip pages (`1/3`), with UTF-8 pixel-width truncation (`...`) preventing any overlap with status pills or timers.
 - **Built for Continuous Long Runs**: Uses PSRAM-backed buffers + external mbedTLS allocation, automatic Wi-Fi exponential-backoff reconnect in `always_on` mode, 800ms push coalescing, and shadow-diffed EPD skip so idle heartbeats never cause unnecessary screen flashes.
 

@@ -1,7 +1,7 @@
 {
   "id": "desktop2_agent",
   "name": "Agent 看板",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "Zectrix NOTE4",
   "api_version": 1,
   "data_sources": [],

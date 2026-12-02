@@ -43,6 +43,48 @@ void SetErr(std::string* out, const char* msg) {
     }
 }
 
+int CompareSemver(const char* a, const char* b) {
+    int a_maj = 0, a_min = 0, a_pat = 0;
+    int b_maj = 0, b_min = 0, b_pat = 0;
+    if (a != nullptr) {
+        std::sscanf(a, "%d.%d.%d", &a_maj, &a_min, &a_pat);
+    }
+    if (b != nullptr) {
+        std::sscanf(b, "%d.%d.%d", &b_maj, &b_min, &b_pat);
+    }
+    if (a_maj != b_maj) return (a_maj < b_maj) ? -1 : 1;
+    if (a_min != b_min) return (a_min < b_min) ? -1 : 1;
+    if (a_pat != b_pat) return (a_pat < b_pat) ? -1 : 1;
+    return 0;
+}
+
+std::string PeekPackageVersion(const uint8_t* pkg_data, size_t pkg_len) {
+    if (pkg_data == nullptr || pkg_len < sizeof(note4_plugin::Header)) {
+        return {};
+    }
+    note4_plugin::Header hdr = {};
+    std::memcpy(&hdr, pkg_data, sizeof(hdr));
+    if (std::memcmp(hdr.magic, note4_plugin::kMagic, 4) != 0 ||
+        hdr.manifest_json_size == 0 ||
+        sizeof(hdr) + hdr.manifest_json_size > pkg_len) {
+        return {};
+    }
+    std::string json_str(
+        reinterpret_cast<const char*>(pkg_data + sizeof(hdr)),
+        hdr.manifest_json_size);
+    cJSON* root = cJSON_Parse(json_str.c_str());
+    if (root == nullptr) {
+        return {};
+    }
+    std::string ver;
+    const cJSON* v = cJSON_GetObjectItem(root, "version");
+    if (cJSON_IsString(v) && v->valuestring != nullptr) {
+        ver = v->valuestring;
+    }
+    cJSON_Delete(root);
+    return ver;
+}
+
 }  // namespace
 
 Note4PluginManager::Note4PluginManager(const char* storage_dir)
@@ -255,6 +297,28 @@ esp_err_t Note4PluginManager::Init() {
             }
         } else {
             TouchMarkerFile(d2_marker);
+        }
+    }
+
+    // Auto-upgrade an older built-in Desktop 2 (e.g. 1.0.0 -> 1.1.0) when
+    // flashing newer firmware onto a device that already has slot_*.n4p.
+    if (auto existing_d2 = FindById("desktop2_agent"); existing_d2 != nullptr) {
+        const std::string factory_ver = PeekPackageVersion(
+            note4_default_plugins::kDesktop2AgentN4p,
+            sizeof(note4_default_plugins::kDesktop2AgentN4p));
+        if (!factory_ver.empty() &&
+            CompareSemver(existing_d2->version(), factory_ver.c_str()) < 0) {
+            std::string err_msg;
+            esp_err_t err = ReplacePlugin(
+                existing_d2->SlotIndex(),
+                note4_default_plugins::kDesktop2AgentN4p,
+                sizeof(note4_default_plugins::kDesktop2AgentN4p), &err_msg);
+            if (err != ESP_OK) {
+#ifndef NOTE4_PLUGIN_HOST_BUILD
+                ESP_LOGW(kTag, "factory Desktop 2 auto-upgrade failed: %s",
+                         err_msg.c_str());
+#endif
+            }
         }
     }
 

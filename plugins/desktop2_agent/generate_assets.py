@@ -95,6 +95,106 @@ def gen_err_bar():
     img.save(ASSETS_DIR / "err_bar.png")
 
 
+def save_pixel_grid(filename: str, rows: list[str]):
+    h = len(rows)
+    w = len(rows[0])
+    img = Image.new("L", (w, h), WHITE)
+    px = img.load()
+    for y, row in enumerate(rows):
+        for x, ch in enumerate(row):
+            if ch == "#":
+                px[x, y] = BLACK
+    img.save(ASSETS_DIR / filename)
+
+
+def gen_status_icons():
+    """10x10 crisp 1bpp status glyphs matching prototype/desktop2_agent.html."""
+    # approval: padlock icon
+    save_pixel_grid(
+        "st_approval.png",
+        [
+            "...####...",
+            "..##..##..",
+            "..#....#..",
+            "..#....#..",
+            ".########.",
+            ".##....##.",
+            ".#......#.",
+            ".#......#.",
+            ".########.",
+            "..........",
+        ],
+    )
+
+    # confirm: question mark icon
+    save_pixel_grid(
+        "st_confirm.png",
+        [
+            "..######..",
+            ".##....##.",
+            ".##....##.",
+            "......##..",
+            ".....##...",
+            "....##....",
+            "....##....",
+            "..........",
+            "....##....",
+            "....##....",
+        ],
+    )
+
+    # error: cross / alert X icon
+    save_pixel_grid(
+        "st_error.png",
+        [
+            "..........",
+            ".##....##.",
+            ".###..###.",
+            "..######..",
+            "...####...",
+            "...####...",
+            "..######..",
+            ".###..###.",
+            ".##....##.",
+            "..........",
+        ],
+    )
+
+    # running: right-pointing play triangle
+    save_pixel_grid(
+        "st_running.png",
+        [
+            "..........",
+            "..#.......",
+            "..###.....",
+            "..#####...",
+            "..#######.",
+            "..#######.",
+            "..#####...",
+            "..###.....",
+            "..#.......",
+            "..........",
+        ],
+    )
+
+    # done: checkmark icon
+    save_pixel_grid(
+        "st_done.png",
+        [
+            "..........",
+            "..........",
+            "........#.",
+            ".......##.",
+            "......###.",
+            ".##..###..",
+            ".######...",
+            "..####....",
+            "...##.....",
+            "..........",
+        ],
+    )
+
+
 def main():
     gen_codex()
     gen_agy()
@@ -102,6 +202,7 @@ def main():
     gen_generic()
     gen_hub_dots()
     gen_err_bar()
+    gen_status_icons()
     print(f"Generated icons in {ASSETS_DIR}")
 
 
