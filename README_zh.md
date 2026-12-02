@@ -68,13 +68,10 @@ code-buddy 将所有桌面页面解耦为可热插拔的单文件 `.n4p` 插件�
 **桌面 2（Agent 任务看板）快速启用：**
 
 ```bash
-# 1. 将桌面 2 插件安装到设备槽位 2
-code-buddy desktop add plugins/dist/desktop2_agent.n4p
-
-# 2. 一键初始化 Codex / Antigravity / ZCode Hooks（无损合并并自动生成 .bak 备份）
+# 1. 一键初始化 Codex / Antigravity / ZCode Hooks（无损合并并自动生成 .bak 备份）
 code-buddy agent init --all
 
-# 3. 启动本地 Agent 聚合服务并实时推送到 Note 4（追加 --demo 可预置 10 条示例任务体验翻页）
+# 2. 启动本地 Agent 聚合服务并实时推送到 Note 4（追加 --demo 可预置 10 条示例任务体验翻页）
 code-buddy agent serve
 ```
 

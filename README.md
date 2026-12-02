@@ -68,13 +68,10 @@ A dedicated real-time monitor for AI coding agents running on your computer, tur
 **Quick start for Desktop 2 (Agent Monitoring):**
 
 ```bash
-# 1. Install Desktop 2 plugin onto your Note 4 (slot 2)
-code-buddy desktop add plugins/dist/desktop2_agent.n4p
-
-# 2. Initialize Hooks for Codex / Antigravity / ZCode (non-destructive, creates .bak)
+# 1. Initialize Hooks for Codex / Antigravity / ZCode (non-destructive, creates .bak)
 code-buddy agent init --all
 
-# 3. Start the local Agent Hub & push live task status to Note 4 (add --demo to preview 10 sample tasks)
+# 2. Start the local Agent Hub & push live task status to Note 4 (add --demo to preview 10 sample tasks)
 code-buddy agent serve
 ```
 

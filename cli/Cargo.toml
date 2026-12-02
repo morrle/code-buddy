@@ -1,6 +1,6 @@
 [package]
 name = "code-buddy"
-version = "0.5.2"
+version = "0.5.3"
 edition = "2021"
 rust-version = "1.80"
 description = "Companion CLI for code-buddy (Zectrix Note 4 ESP32-S3 e-paper desk companion) supporting BLE, Wi-Fi, and USB"

@@ -8,6 +8,16 @@
 
 > **版本号唯一数据源**：全项目版本号统一维护在根目录 [`VERSION`](./VERSION)，编译时自动注入 ESP-IDF 固件与 Rust CLI。发版时请使用 `python3 scripts/release.py` 一键更新版本号、生成变更日志章节并创建带更新说明的 Git Tag。
 
+## [0.5.3] - 2026-12-02
+
+### 新增
+- 将**桌面 2 — 多 Agent 任务监控看板**（`desktop2_agent.n4p`，约 6.6 KB）直接内置到 ESP32-S3 固件中（`default_desktop2_n4p.h`）：全新刷机或从旧版固件升级时首次开机自动安装至槽位 2；若用户后续主动移除则不会重复恢复；执行「恢复出厂设置」时自动同步恢复桌面 1 与桌面 2。
+- 通用化 `plugins/tools/pack_plugin.py --emit-header`，支持为任意 `.n4p` 插件自动生成对应的头文件保护宏与 C++ 符号名。
+
+### 变更
+- 精简 `README.md` 与 `README_zh.md` 中桌面 2 的启用步骤（无需再手动执行 `code-buddy desktop add`）。
+- 优化 `scripts/release.py tag`（增加 `--cleanup=verbatim`），在附注 Git Tag 中完整保留 Markdown 标题格式。
+
 ## [0.5.2] - 2026-12-02
 
 ### 新增
@@ -44,6 +54,7 @@
 - 跨平台 **Rust 配套 CLI**（`cli/`）：支持蓝牙 BLE、Wi-Fi（mDNS + HTTP/WebSocket）与 USB 串口三通道连接，提供设备扫描连接、`.n4p` 插件管理、`logs -f` 实时日志、日志/HTTP/WS 推流、配网/定位、硬件诊断与固件备份功能。
 - 配置 GitHub Actions CI/CD 工作流（`.github/workflows/build.yml`），在推送 `v*` 标签时自动构建合并固件镜像、macOS/Windows CLI 二进制与 SHA-256 校验文件并发布 GitHub Release。
 
+[0.5.3]: https://github.com/morrle/code-buddy/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/morrle/code-buddy/compare/v0.51...v0.5.2
 [0.5.1]: https://github.com/morrle/code-buddy/compare/v0.5.0...v0.51
 [0.5.0]: https://github.com/morrle/code-buddy/releases/tag/v0.5.0

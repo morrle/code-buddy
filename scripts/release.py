@@ -37,7 +37,7 @@ SEMVER_RE = re.compile(
 )
 FIRST_SECTION_RE = re.compile(r"^## \[([^\]]+)\]", re.MULTILINE)
 FIRST_LINK_DEF_RE = re.compile(
-    r"^\[([^\]]+)\]:\s+(https://github\.com/[^/]+/[^/]+)/(?:compare/[^\s.]+\.\.\.([^\s]+)|releases/tag/([^\s]+))\s*$",
+    r"^\[([^\]]+)\]:\s+(https://github\.com/[^/]+/[^/]+)/(?:compare/[^\s]+?\.\.\.([^\s]+)|releases/tag/([^\s]+))\s*$",
     re.MULTILINE,
 )
 
@@ -267,7 +267,7 @@ def cmd_tag(version_arg: str | None, dry_run: bool, force: bool) -> int:
         tmp_path = Path(tmp.name)
 
     try:
-        cmd = ["git", "tag", "-a", tag_name, "-F", str(tmp_path)]
+        cmd = ["git", "tag", "-a", "--cleanup=verbatim", tag_name, "-F", str(tmp_path)]
         if force:
             cmd.insert(2, "-f")
         subprocess.run(cmd, cwd=REPO_ROOT, check=True)

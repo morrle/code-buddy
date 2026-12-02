@@ -34,7 +34,7 @@ public:
     ~Note4PluginManager();
 
     // Mount SPIFFS (on ESP32), recover any interrupted replacement backups,
-    // load all persisted slot_*.n4p plugins, and install factory Desktop 1 if empty.
+    // load all persisted slot_*.n4p plugins, and install built-in Desktop 1 & 2 if missing.
     esp_err_t Init();
 
     // Transactional ADD: validates .n4p + dry-run renders + atomically persists.
@@ -54,6 +54,9 @@ public:
 
     // Restore built-in factory Desktop 1 (.n4p) into slot 0.
     esp_err_t RestoreFactoryDesktop1(std::string* out_error = nullptr);
+
+    // Restore built-in factory Desktop 1 (slot 0) and Desktop 2 (slot 1).
+    esp_err_t RestoreFactoryDesktops(std::string* out_error = nullptr);
 
     // Update host context (time/config/battery) across all active plugins.
     void UpdateHostContext(const Note4PluginHostContext& ctx);

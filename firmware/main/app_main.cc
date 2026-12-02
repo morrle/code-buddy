@@ -1277,7 +1277,7 @@ private:
                 cli_server_->Stop();
             }
             wifi_.Disconnect();
-            GlobalPluginManager().RestoreFactoryDesktop1();
+            GlobalPluginManager().RestoreFactoryDesktops();
             config_store_.ResetFactory();
             vTaskDelay(pdMS_TO_TICKS(150));
             esp_restart();

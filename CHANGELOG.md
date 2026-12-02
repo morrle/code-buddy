@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > **Single Source of Truth**: The project version is maintained in the root [`VERSION`](./VERSION) file and automatically injected into both the ESP-IDF firmware and the Rust CLI at build time. Use `python3 scripts/release.py` to bump versions and create annotated release tags with changelog notes.
 
+## [0.5.3] - 2026-12-02
+
+### Added
+- Embedded **Desktop 2 — Multi-Agent Task Board** (`desktop2_agent.n4p`, ~6.6 KB) directly inside the ESP32-S3 firmware (`default_desktop2_n4p.h`): automatically installed to slot 2 on fresh boot or when upgrading from older firmware, preserved as removed if explicitly deleted by the user, and restored alongside Desktop 1 on factory reset.
+- Generalized `plugins/tools/pack_plugin.py --emit-header` to derive header guards and C++ symbols automatically for any `.n4p` plugin.
+
+### Changed
+- Simplified Desktop 2 quick-start instructions in `README.md` and `README_zh.md` (no manual `code-buddy desktop add` step required).
+- Preserved Markdown section headings in annotated release git tags (`--cleanup=verbatim` in `scripts/release.py`).
+
 ## [0.5.2] - 2026-12-02
 
 ### Added
@@ -45,6 +55,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Cross-platform **Rust Companion CLI** (`cli/`) supporting Bluetooth BLE, Wi-Fi (mDNS + HTTP/WebSocket), and USB-Serial/JTAG for device discovery, `.n4p` plugin management, live `logs -f`, log/HTTP/WS streaming, Wi-Fi/location setup, hardware diagnostics, and firmware backup.
 - GitHub Actions CI/CD workflow (`.github/workflows/build.yml`) outputting merged ESP32-S3 firmware images, macOS/Windows CLI binaries, SHA-256 checksums, and GitHub Releases on `v*` tags.
 
+[0.5.3]: https://github.com/morrle/code-buddy/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/morrle/code-buddy/compare/v0.51...v0.5.2
 [0.5.1]: https://github.com/morrle/code-buddy/compare/v0.5.0...v0.51
 [0.5.0]: https://github.com/morrle/code-buddy/releases/tag/v0.5.0

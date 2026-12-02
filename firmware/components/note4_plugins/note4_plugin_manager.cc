@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include "default_desktop1_n4p.h"
+#include "default_desktop2_n4p.h"
 #include "note4_page_manager.h"
 #include "note4_sync_manager.h"
 
@@ -24,6 +25,16 @@ constexpr char kTag[] = "note4_plugmgr";
 bool FileExists(const std::string& path) {
     struct stat st = {};
     return stat(path.c_str(), &st) == 0;
+}
+
+void TouchMarkerFile(const std::string& path) {
+    FILE* fp = std::fopen(path.c_str(), "wb");
+    if (fp != nullptr) {
+        std::fputc('1', fp);
+        std::fflush(fp);
+        fsync(fileno(fp));
+        std::fclose(fp);
+    }
 }
 
 void SetErr(std::string* out, const char* msg) {
@@ -206,7 +217,7 @@ esp_err_t Note4PluginManager::Init() {
         RefreshSlotIndicesLocked();
     }
 
-    // First boot or corrupt slot 0: automatically install factory Desktop 1 (.n4p).
+    // First boot or corrupt slot 0: automatically install built-in Desktop 1 (.n4p).
     if (Count() == 0) {
         std::string err_msg;
         esp_err_t err = AddPlugin(
@@ -219,6 +230,31 @@ esp_err_t Note4PluginManager::Init() {
                      err_msg.c_str());
 #endif
             return err;
+        }
+    }
+
+    // Seed built-in Desktop 2 (Multi-Agent Task Board) once on fresh flash or
+    // when upgrading from older firmware that only shipped Desktop 1. A marker
+    // file ensures it is not re-added if the user explicitly removes slot 2.
+    const std::string d2_marker = storage_dir_ + "/.d2_seeded";
+    if (!FileExists(d2_marker)) {
+        if (FindById("desktop2_agent") == nullptr &&
+            Count() < note4_plugin::kMaxDesktopSlots) {
+            std::string err_msg;
+            esp_err_t err = AddPlugin(
+                note4_default_plugins::kDesktop2AgentN4p,
+                sizeof(note4_default_plugins::kDesktop2AgentN4p), nullptr,
+                &err_msg);
+            if (err == ESP_OK) {
+                TouchMarkerFile(d2_marker);
+            } else {
+#ifndef NOTE4_PLUGIN_HOST_BUILD
+                ESP_LOGW(kTag, "factory Desktop 2 install failed: %s",
+                         err_msg.c_str());
+#endif
+            }
+        } else {
+            TouchMarkerFile(d2_marker);
         }
     }
 
@@ -418,6 +454,34 @@ esp_err_t Note4PluginManager::RestoreFactoryDesktop1(std::string* out_error) {
     return ReplacePlugin(0, note4_default_plugins::kDesktop1WeatherN4p,
                          sizeof(note4_default_plugins::kDesktop1WeatherN4p),
                          out_error);
+}
+
+esp_err_t Note4PluginManager::RestoreFactoryDesktops(std::string* out_error) {
+    esp_err_t err = RestoreFactoryDesktop1(out_error);
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    while (Count() > 2) {
+        err = RemovePlugin(Count() - 1, out_error);
+        if (err != ESP_OK) {
+            return err;
+        }
+    }
+
+    if (Count() < 2) {
+        err = AddPlugin(note4_default_plugins::kDesktop2AgentN4p,
+                        sizeof(note4_default_plugins::kDesktop2AgentN4p),
+                        nullptr, out_error);
+    } else {
+        err = ReplacePlugin(1, note4_default_plugins::kDesktop2AgentN4p,
+                            sizeof(note4_default_plugins::kDesktop2AgentN4p),
+                            out_error);
+    }
+    if (err == ESP_OK) {
+        TouchMarkerFile(storage_dir_ + "/.d2_seeded");
+    }
+    return err;
 }
 
 void Note4PluginManager::UpdateHostContext(const Note4PluginHostContext& ctx) {
