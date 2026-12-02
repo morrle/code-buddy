@@ -8,6 +8,18 @@
 
 > **版本号唯一数据源**：全项目版本号统一维护在根目录 [`VERSION`](./VERSION)，编译时自动注入 ESP-IDF 固件与 Rust CLI。发版时请使用 `python3 scripts/release.py` 一键更新版本号、生成变更日志章节并创建带更新说明的 Git Tag。
 
+## [0.5.5] - 2026-12-02
+
+### 新增
+- **桌面 2 状态胶囊前置图标与内置插件自动升级**：为 `desktop2_agent`（`v1.1.0`）新增 5 枚 10×10 1bpp 状态图标（`st_approval` 锁形、`st_confirm` 问号、`st_error` 叉号、`st_running` 播放三角、`st_done` 勾选），固件 `pill` 绘制原语新增前置图标及实底/描边自动反色支持（`icon` / `icon_var` / `icon_prefix`）；`Note4PluginManager::Init()` 支持按语义版本自动将 SPIFFS 中旧版出厂桌面 2 无感升级至新版。
+- **充电指示灯控制与悬浮音量浮层**：在 `zectrix_board` 中新增受控充电 LED 指示逻辑，并在 `note4_settings_ui` 中增加悬浮音量调节浮层。
+
+### 变更
+- **桌面 2「已完成」实底样式与原型/文档同步**：将「已完成（`done`）」状态胶囊统一改为与「待审批」「待确认」「异常中断」一致的黑底白字实底样式（`✓ 已完成`），「执行中」保持白底黑框描边样式（`▶ 执行中`），并调整长标题截断宽度（`max_w: 266`）避免与加宽后的状态胶囊重叠；同步更新交互原型 `prototype/desktop2_agent.html` 为实底已完成样式及 `1h2m3s` / `3m10s` / `42s` 紧凑计时格式，并刷新 `README.md` / `README_zh.md` 的桌面 2 示例截图与说明。
+
+### 修复
+- **过滤 Codex Desktop 内部占位会话**：在 `code-buddy agent serve` 中过滤缺少提示词与工作区目录的 Codex Desktop 内部后台线程，以及空提示词或字面量 `"Codex 任务"` 占位标题会话。
+
 ## [0.5.4] - 2026-12-02
 
 ### 新增
@@ -72,6 +84,7 @@
 - 跨平台 **Rust 配套 CLI**（`cli/`）：支持蓝牙 BLE、Wi-Fi（mDNS + HTTP/WebSocket）与 USB 串口三通道连接，提供设备扫描连接、`.n4p` 插件管理、`logs -f` 实时日志、日志/HTTP/WS 推流、配网/定位、硬件诊断与固件备份功能。
 - 配置 GitHub Actions CI/CD 工作流（`.github/workflows/build.yml`），在推送 `v*` 标签时自动构建合并固件镜像、macOS/Windows CLI 二进制与 SHA-256 校验文件并发布 GitHub Release。
 
+[0.5.5]: https://github.com/morrle/code-buddy/compare/v0.5.4...v0.5.5
 [0.5.4]: https://github.com/morrle/code-buddy/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/morrle/code-buddy/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/morrle/code-buddy/compare/v0.51...v0.5.2

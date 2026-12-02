@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > **Single Source of Truth**: The project version is maintained in the root [`VERSION`](./VERSION) file and automatically injected into both the ESP-IDF firmware and the Rust CLI at build time. Use `python3 scripts/release.py` to bump versions and create annotated release tags with changelog notes.
 
+## [0.5.5] - 2026-12-02
+
+### Added
+- **Desktop 2 Status Badge Icons & Automatic Factory Upgrade**: Added 5 crisp 10×10 1bpp status icons (`st_approval`, `st_confirm`, `st_error`, `st_running`, `st_done`) bundled in `desktop2_agent` (`v1.1.0`), extended the firmware `pill` draw op with leading icon + automatic foreground inversion (`icon` / `icon_var` / `icon_prefix`), and added semver auto-upgrade in `Note4PluginManager::Init()` so flashing newer firmware automatically upgrades older factory Desktop 2 slots in SPIFFS.
+- **Gated Charging LED Indicator & Floating Volume Overlay**: Added gated charging LED indication in `zectrix_board` and an on-screen floating volume overlay in `note4_settings_ui`.
+
+### Changed
+- **Desktop 2 Filled `Done` Badge & Prototype/Docs Alignment**: Changed the `已完成` (`done`) status pill to a solid inverted badge (`✓ 已完成`, matching `待审批` / `待确认` / `异常中断`) across firmware, CLI (`code-buddy agent serve`), and `prototype/desktop2_agent.html`; kept `执行中` (`running`) as an outlined `▶ 执行中` pill; adjusted title truncation width (`max_w: 266`) to keep clean spacing; updated prototype elapsed timers to the compact `1h2m3s` / `3m10s` / `42s` format; and refreshed the Desktop 2 screenshots and descriptions in `README.md` and `README_zh.md`.
+
+### Fixed
+- **Codex Desktop Phantom Task Filtering**: Filtered Codex Desktop internal background sessions lacking both user prompt and working directory, as well as empty prompts or literal `"Codex 任务"` placeholder titles, in `code-buddy agent serve`.
+
 ## [0.5.4] - 2026-12-02
 
 ### Added
@@ -73,6 +85,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Cross-platform **Rust Companion CLI** (`cli/`) supporting Bluetooth BLE, Wi-Fi (mDNS + HTTP/WebSocket), and USB-Serial/JTAG for device discovery, `.n4p` plugin management, live `logs -f`, log/HTTP/WS streaming, Wi-Fi/location setup, hardware diagnostics, and firmware backup.
 - GitHub Actions CI/CD workflow (`.github/workflows/build.yml`) outputting merged ESP32-S3 firmware images, macOS/Windows CLI binaries, SHA-256 checksums, and GitHub Releases on `v*` tags.
 
+[0.5.5]: https://github.com/morrle/code-buddy/compare/v0.5.4...v0.5.5
 [0.5.4]: https://github.com/morrle/code-buddy/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/morrle/code-buddy/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/morrle/code-buddy/compare/v0.51...v0.5.2
