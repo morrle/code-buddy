@@ -9,6 +9,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > **Single Source of Truth**: The project version is maintained in the root [`VERSION`](./VERSION) file and automatically injected into both the ESP-IDF firmware and the Rust CLI at build time. Use `python3 scripts/release.py` to bump versions and create annotated release tags with changelog notes.
 
+## [0.5.4] - 2026-12-02
+
+### Added
+- **Persistent BLE Session Daemon (`code-buddy ble-daemon`)**: Keeps the BLE GATT connection active across CLI invocations so `status`, `logs`, `info`, `desktop`, `stream`, and `agent serve` share a single link without re-scanning; disconnects immediately on `code-buddy disconnect` or automatically after 3 minutes of inactivity (`CODE_BUDDY_BLE_IDLE_SECS`), pausing the idle timer while log streams are active.
+- **QWeather Ed25519 JWT Weather Auth**: Added native RFC 8032 EdDSA JWT authentication (`iss`/`sub`/`kid`/`iat`/`exp`) with transparent PSRAM-backed gzip decompression in firmware, paired with `code-buddy weather set/status/clear` CLI commands (supporting PKCS#8 Ed25519 PEM keys) and inactive-by-default gating until configured.
+- **Internal / Synthetic Agent Hook Filtering**: Filtered app-generated and non-user hook sessions across Codex Desktop (e.g. post-turn `"This is an app-generated request for a suggested..."` and ephemeral title generators), ZCode (compaction `SessionStart`, subagents, `warmup`), and Antigravity (subagents, system wakeup messages, bare `SessionStart`), with dimmed `SKIP` logs in `agent serve`.
+- Documented `code-buddy agent` subcommands and BLE keep-alive behavior in `cli/README.md`.
+
+### Changed
+- **Aggressive ESP32-S3 Internal SRAM Optimization**: Routed general allocations, BSS segments, `Note4Canvas`, `LogHub`, EPD batch buffer, Wi-Fi/LWIP, NimBLE host pools, and non-flash task stacks (`note4_cli_usb`, `note4_cli_ble`, `httpd`, `nimble_host`) to 8MB PSRAM; trimmed Wi-Fi/BLE/IRAM/mbedTLS and added an on-demand 10s idle-reaped internal-SRAM RPC worker (`note4_rpc`) with a RAM-only fast path — cutting internal SRAM usage from 69% to 34% under Wi-Fi + BLE + refresh load.
+- **Desktop 2 Compact Elapsed Timers**: Formatted live task durations as `5s`, `4m10s`, and `1h3m2s` instead of `MM:SS` while keeping the 15s local e-paper partial refresh cadence.
+- **BLE Discovery & Status Latency Reporting**: Added adapter `PoweredOn` readiness wait, two-phase early-exit BLE scan (128-bit service UUID hardware filter + unfiltered fallback), and GATT connect retry; `code-buddy status` now reports pure RPC round-trip latency and persistent BLE session remaining idle time.
+
+### Fixed
+- **Battery Percentage Stability**: Added `battery_estimator` in `zectrix_board` to smooth ADC readings and prevent battery percentage rebound during discharge.
+- **CLI `agent` Subcommand Flag Collision**: Renamed `agent init/serve/emit` hub flags from `--host`/`--port` to `--hub-host`/`--hub-port` to resolve `clap` panic against global `--host`/`--port` device overrides, and added `Cli::command().debug_assert()` test coverage.
+- **Wi-Fi Initialization & Network Sync Resilience**: Fixed `WIFI_AUTH_WPA2_PSK` threshold and PMF config, surfaced real Wi-Fi driver errors/disconnect reason codes in CLI RPC, raised `refresh`/`weather` RPC timeout to 45s, fixed HTTPS Date fallback URL, gave `online_quote` an independent timeout budget, and cached AQI 403 skips per host.
+
 ## [0.5.3] - 2026-12-02
 
 ### Added
@@ -55,6 +73,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Cross-platform **Rust Companion CLI** (`cli/`) supporting Bluetooth BLE, Wi-Fi (mDNS + HTTP/WebSocket), and USB-Serial/JTAG for device discovery, `.n4p` plugin management, live `logs -f`, log/HTTP/WS streaming, Wi-Fi/location setup, hardware diagnostics, and firmware backup.
 - GitHub Actions CI/CD workflow (`.github/workflows/build.yml`) outputting merged ESP32-S3 firmware images, macOS/Windows CLI binaries, SHA-256 checksums, and GitHub Releases on `v*` tags.
 
+[0.5.4]: https://github.com/morrle/code-buddy/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/morrle/code-buddy/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/morrle/code-buddy/compare/v0.51...v0.5.2
 [0.5.1]: https://github.com/morrle/code-buddy/compare/v0.5.0...v0.51

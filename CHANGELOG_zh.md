@@ -8,6 +8,24 @@
 
 > **版本号唯一数据源**：全项目版本号统一维护在根目录 [`VERSION`](./VERSION)，编译时自动注入 ESP-IDF 固件与 Rust CLI。发版时请使用 `python3 scripts/release.py` 一键更新版本号、生成变更日志章节并创建带更新说明的 Git Tag。
 
+## [0.5.4] - 2026-12-02
+
+### 新增
+- **CLI 蓝牙 BLE 持久会话代理（`code-buddy ble-daemon`）**：通过 BLE 连接设备后在后台持续保持活跃 GATT 连接，使 `status`、`logs`、`info`、`desktop`、`stream` 与 `agent serve` 并发复用同一条链路、免去反复扫描重连；执行 `code-buddy disconnect` 时立即断开，连续 **3 分钟**无交互（可通过 `CODE_BUDDY_BLE_IDLE_SECS` 调整）自动断开省电，且日志流监听期间暂停空闲计时。
+- **和风天气 Ed25519 JWT 认证**：固件端新增原生 RFC 8032 EdDSA JWT 签名认证（`iss`/`sub`/`kid`/`iat`/`exp`）与基于 PSRAM 的透明 gzip 解压，默认未激活直到通过 CLI 配置；CLI 新增 `code-buddy weather set/status/clear` 子命令（支持 PKCS#8 Ed25519 私钥解析）。
+- **多 Agent 内置/非用户会话过滤**：在 `code-buddy agent serve` 中过滤 Codex Desktop 回合结束后自动生成的 `"This is an app-generated request for a suggested..."`、临时标题生成会话，以及 ZCode（上下文压缩、子 Agent、`warmup`）与 Antigravity（子 Agent、系统唤醒消息、空白 `SessionStart`）等非用户主动请求，并在终端输出灰色 `SKIP` 日志便于观察。
+- 在 `cli/README.md` 补充 `code-buddy agent` 完整指令用法与 BLE 持久会话保活说明。
+
+### 变更
+- **ESP32-S3 内部 SRAM 深度优化**：将常规堆分配、部分 BSS、`Note4Canvas`、`LogHub`、墨水屏批处理缓冲、Wi-Fi/LWIP、NimBLE 协议栈及非 Flash 任务栈（`note4_cli_usb`、`note4_cli_ble`、`httpd`、`nimble_host`）全面卸载至 8MB PSRAM，精简 Wi-Fi/BLE/IRAM/mbedTLS，并引入按需拉起、10 秒空闲回收的内部 SRAM RPC 工作线程（`note4_rpc`）与纯内存 RPC 快速路径；实测 Wi-Fi + BLE + 刷屏负载下内部 SRAM 占用由 69% 降至 34%。
+- **桌面 2 任务耗时紧凑格式**：将设备端运行耗时展示从 `MM:SS` 调整为与各 Agent 一致的 `5s`、`4m10s`、`1h3m2s` 格式（保留 15 秒本地局刷间隔）。
+- **BLE 扫描稳定性与 `status` 延迟口径优化**：增加蓝牙适配器 `PoweredOn` 就绪等待、两阶段早停扫描（先按 128-bit Service UUID 硬件过滤，未命中再兜底无过滤扫描）及 GATT 建连重试；`code-buddy status` 改为统计真实 RPC 往返延迟并展示 BLE 持久会话保活倒计时。
+
+### 修复
+- **电池电量防回弹**：在 `zectrix_board` 中新增 `battery_estimator` 对 ADC 电压采样与电量曲线进行滤波防抖，消除放电过程中的电量百分比回弹。
+- **修复 `code-buddy agent` 参数冲突崩溃**：将 `agent init/serve/emit` 的本地聚合服务参数重命名为 `--hub-host` / `--hub-port`，彻底消除与全局设备参数 `--host` / `--port` 的 `clap` 冲突 panic，并新增 `Cli::command().debug_assert()` 单元测试。
+- **Wi-Fi 初始化与网络同步加固**：修复 `WIFI_AUTH_WPA2_PSK` 鉴权阈值与 PMF 配置，在 CLI RPC 中透传真实驱动错误码与断开原因；将 `refresh`/`weather` RPC 超时提升至 45s；修复 HTTPS Date 校时兜底地址、为在线谨言分配独立超时预算，并按主机缓存 AQI 403 跳过状态。
+
 ## [0.5.3] - 2026-12-02
 
 ### 新增
@@ -54,6 +72,7 @@
 - 跨平台 **Rust 配套 CLI**（`cli/`）：支持蓝牙 BLE、Wi-Fi（mDNS + HTTP/WebSocket）与 USB 串口三通道连接，提供设备扫描连接、`.n4p` 插件管理、`logs -f` 实时日志、日志/HTTP/WS 推流、配网/定位、硬件诊断与固件备份功能。
 - 配置 GitHub Actions CI/CD 工作流（`.github/workflows/build.yml`），在推送 `v*` 标签时自动构建合并固件镜像、macOS/Windows CLI 二进制与 SHA-256 校验文件并发布 GitHub Release。
 
+[0.5.4]: https://github.com/morrle/code-buddy/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/morrle/code-buddy/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/morrle/code-buddy/compare/v0.51...v0.5.2
 [0.5.1]: https://github.com/morrle/code-buddy/compare/v0.5.0...v0.51
