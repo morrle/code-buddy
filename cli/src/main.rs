@@ -37,5 +37,15 @@ async fn run() -> Result<()> {
             commands::version::run_version(&cli.global);
             Ok(())
         }
+        Commands::BleDaemon(args) => {
+            code_buddy::transport::ble_daemon::run_ble_daemon(
+                args.target,
+                args.idle_secs,
+                args.connect_timeout,
+                args.state_file,
+                args.startup_file,
+            )
+            .await
+        }
     }
 }

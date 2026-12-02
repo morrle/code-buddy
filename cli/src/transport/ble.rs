@@ -1,19 +1,20 @@
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use base64::Engine;
 use btleplug::api::{
-    Central, Characteristic, Manager as _, Peripheral as _, ScanFilter, WriteType,
+    Central, CentralState, Characteristic, Manager as _, Peripheral as _, ScanFilter, WriteType,
 };
 use btleplug::platform::{Adapter, Manager, Peripheral};
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{broadcast, mpsc, Mutex};
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{CliError, Result};
@@ -23,13 +24,17 @@ use crate::protocol::{
     DesktopSlotInfo, DeviceInfo, DiscoveredDevice, LocationConfig, LocationSetRequest, LogLine,
     PowerAck, PowerAction, RefreshResult, RefreshTarget, RpcRequest, RpcResponse, TransportKind,
     WeatherConfigRequest, WeatherConfigStatus, WifiApInfo, WifiConfigRequest, WifiConfigStatus,
-    BLE_CHAR_LOG_TX_UUID, BLE_CHAR_RPC_RX_UUID,
-    BLE_CHAR_RPC_TX_UUID, BLE_CHAR_STREAM_RX_UUID, BLE_SERVICE_UUID,
+    BLE_CHAR_LOG_TX_UUID, BLE_CHAR_RPC_RX_UUID, BLE_CHAR_RPC_TX_UUID, BLE_CHAR_STREAM_RX_UUID,
+    BLE_SERVICE_UUID,
 };
+use crate::transport::ble_daemon::{self, BleDaemonClient, BleSessionOps};
 use crate::transport::{BackupTransferResult, DeviceTransport, ProgressCallback};
 
 /// Safe GATT payload chunk size assuming BLE 5 MTU negotiation (>= 185 bytes).
 const BLE_RPC_CHUNK_PAYLOAD: usize = 160;
+
+/// Polling cadence during early-exit BLE discovery scan.
+const BLE_SCAN_POLL_INTERVAL: Duration = Duration::from_millis(120);
 
 async fn get_ble_adapter() -> Result<Adapter> {
     let manager = Manager::new().await.map_err(|e| CliError::Transport {
@@ -66,9 +71,117 @@ fn is_candidate_device(name: Option<&str>, services: &[uuid::Uuid]) -> bool {
     false
 }
 
+/// Inspect currently discovered peripherals and return the best match immediately.
+async fn find_matching_peripheral(
+    adapter: &Adapter,
+    target_lower: Option<&str>,
+) -> Result<Option<(Peripheral, String)>> {
+    let peripherals = adapter.peripherals().await.map_err(|e| CliError::Transport {
+        transport: "ble",
+        message: format!("枚举 BLE 外设失败: {e}"),
+    })?;
+
+    let mut fallback: Option<(Peripheral, String)> = None;
+
+    for p in peripherals {
+        let Ok(Some(props)) = p.properties().await else {
+            continue;
+        };
+        let id_str = p.id().to_string();
+        let mac_str = props.address.to_string();
+        let name_str = props.local_name.clone().unwrap_or_default();
+        let has_service = props.services.contains(&BLE_SERVICE_UUID);
+
+        let is_match = match target_lower {
+            Some(q) => {
+                name_str.to_ascii_lowercase().contains(q)
+                    || id_str.to_ascii_lowercase().contains(q)
+                    || mac_str.to_ascii_lowercase().contains(q)
+            }
+            None => is_candidate_device(props.local_name.as_deref(), &props.services),
+        };
+
+        if !is_match {
+            continue;
+        }
+
+        let label = if name_str.is_empty() {
+            id_str
+        } else {
+            format!("{name_str} ({id_str})")
+        };
+
+        // Prefer peripherals explicitly advertising the code-buddy GATT service UUID.
+        if has_service || target_lower.is_some() {
+            return Ok(Some((p, label)));
+        }
+        if fallback.is_none() {
+            fallback = Some((p, label));
+        }
+    }
+
+    Ok(fallback)
+}
+
+/// Wait briefly for macOS CoreBluetooth / OS BLE adapter to reach `PoweredOn`
+/// before starting a scan in a freshly spawned process.
+async fn wait_adapter_powered_on(adapter: &Adapter) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_millis(2000);
+    loop {
+        match adapter.adapter_state().await {
+            Ok(CentralState::PoweredOn) => return Ok(()),
+            Ok(CentralState::PoweredOff) => {
+                return Err(CliError::Transport {
+                    transport: "ble",
+                    message: "系统蓝牙当前处于关闭状态，请先开启蓝牙后再重试".into(),
+                });
+            }
+            Ok(CentralState::Unknown) | Err(_) => {
+                if Instant::now() >= deadline {
+                    // Proceed optimistically if backend doesn't report adapter_state reliably.
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+        }
+    }
+}
+
+/// Run a single early-exit BLE scan phase with the given `ScanFilter`.
+async fn scan_phase_until_match(
+    adapter: &Adapter,
+    filter: ScanFilter,
+    target_lower: Option<&str>,
+    max_duration: Duration,
+) -> Result<Option<(Peripheral, String)>> {
+    adapter
+        .start_scan(filter)
+        .await
+        .map_err(|e| CliError::Transport {
+            transport: "ble",
+            message: format!("启动 BLE 扫描失败: {e}"),
+        })?;
+
+    let deadline = Instant::now() + max_duration;
+    let mut matched = None;
+    loop {
+        tokio::time::sleep(BLE_SCAN_POLL_INTERVAL).await;
+        if let Some(hit) = find_matching_peripheral(adapter, target_lower).await? {
+            matched = Some(hit);
+            break;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+    }
+    let _ = adapter.stop_scan().await;
+    Ok(matched)
+}
+
 /// Scan nearby BLE peripherals advertising code-buddy GATT service or matching names.
 pub async fn scan_ble_devices(duration: Duration) -> Result<Vec<DiscoveredDevice>> {
     let adapter = get_ble_adapter().await?;
+    wait_adapter_powered_on(&adapter).await?;
     adapter
         .start_scan(ScanFilter::default())
         .await
@@ -120,68 +233,76 @@ pub async fn scan_ble_devices(duration: Duration) -> Result<Vec<DiscoveredDevice
     Ok(found)
 }
 
-/// Bluetooth Low Energy (BLE GATT) transport powered by `btleplug`.
-pub struct BleTransport {
+/// Direct BLE GATT connection with a single background notification dispatcher.
+///
+/// Used directly inside the persistent BLE session daemon (or when
+/// `CODE_BUDDY_BLE_NO_DAEMON=1` is set).
+pub struct BleDirectClient {
     peripheral: Peripheral,
     device_label: String,
     rpc_rx: Characteristic,
     rpc_tx: Characteristic,
     log_tx: Option<Characteristic>,
     stream_rx: Option<Characteristic>,
-    timeout: Duration,
     next_id: AtomicU64,
     rpc_lock: Mutex<()>,
+    rpc_notif_rx: Mutex<mpsc::UnboundedReceiver<Vec<u8>>>,
+    log_tx_broadcast: broadcast::Sender<String>,
+    log_sub_lock: Mutex<()>,
+    log_sub_count: AtomicUsize,
+    alive: Arc<AtomicBool>,
+    reader_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
-impl BleTransport {
+impl BleDirectClient {
+    /// Discover (with adapter readiness wait + two-phase early-exit scan) and
+    /// establish a direct BLE GATT connection.
     pub async fn connect(target: Option<String>, timeout: Duration) -> Result<Self> {
         let adapter = get_ble_adapter().await?;
-        adapter
-            .start_scan(ScanFilter::default())
-            .await
-            .map_err(|e| CliError::Transport {
-                transport: "ble",
-                message: format!("启动 BLE 扫描失败: {e}"),
-            })?;
-
-        let scan_time = timeout.min(Duration::from_secs(5));
-        tokio::time::sleep(scan_time).await;
-        let _ = adapter.stop_scan().await;
-
-        let peripherals = adapter.peripherals().await.map_err(|e| CliError::Transport {
-            transport: "ble",
-            message: format!("枚举 BLE 外设失败: {e}"),
-        })?;
-
-        let mut matched: Option<(Peripheral, String)> = None;
+        wait_adapter_powered_on(&adapter).await?;
         let target_lower = target.as_ref().map(|s| s.to_ascii_lowercase());
 
-        for p in peripherals {
-            let Ok(Some(props)) = p.properties().await else {
-                continue;
-            };
-            let id_str = p.id().to_string();
-            let mac_str = props.address.to_string();
-            let name_str = props.local_name.clone().unwrap_or_default();
+        // 1. Check already-cached peripherals first (instant on macOS CoreBluetooth if known).
+        let mut matched = find_matching_peripheral(&adapter, target_lower.as_deref()).await?;
 
-            let is_match = match &target_lower {
-                Some(q) => {
-                    name_str.to_ascii_lowercase().contains(q)
-                        || id_str.to_ascii_lowercase().contains(q)
-                        || mac_str.to_ascii_lowercase().contains(q)
-                }
-                None => is_candidate_device(props.local_name.as_deref(), &props.services),
-            };
+        // 2. Phase 1: When auto-discovering (`target == None`), filter by our custom 128-bit
+        //    GATT Service UUID so CoreBluetooth performs hardware filtering without being drowned
+        //    out by nearby beacons. Stops immediately once matched.
+        let total_scan_budget = timeout.min(Duration::from_secs(8)).max(Duration::from_secs(3));
+        if matched.is_none() && target_lower.is_none() {
+            let phase1_limit = total_scan_budget.min(Duration::from_secs(4));
+            matched = scan_phase_until_match(
+                &adapter,
+                ScanFilter {
+                    services: vec![BLE_SERVICE_UUID],
+                },
+                None,
+                phase1_limit,
+            )
+            .await?;
+        }
 
-            if is_match {
-                let label = if name_str.is_empty() {
-                    id_str
-                } else {
-                    format!("{name_str} ({id_str})")
-                };
-                matched = Some((p, label));
-                break;
+        // 3. Phase 2 (fallback / named target): Unfiltered scan catches name-only matches,
+        //    handles macOS CoreBluetooth cold-start hiccups, and covers ESP32 disconnect->re-adv delay.
+        if matched.is_none() {
+            let phase2_limit = if target_lower.is_none() {
+                total_scan_budget
+                    .saturating_sub(Duration::from_secs(4))
+                    .max(Duration::from_secs(3))
+            } else {
+                total_scan_budget
+            };
+            // Brief settle pause between stop_scan and restart on CoreBluetooth.
+            if target_lower.is_none() {
+                tokio::time::sleep(Duration::from_millis(120)).await;
             }
+            matched = scan_phase_until_match(
+                &adapter,
+                ScanFilter::default(),
+                target_lower.as_deref(),
+                phase2_limit,
+            )
+            .await?;
         }
 
         let (peripheral, device_label) = matched.ok_or_else(|| CliError::Transport {
@@ -193,13 +314,33 @@ impl BleTransport {
         })?;
 
         if !peripheral.is_connected().await.unwrap_or(false) {
-            peripheral
-                .connect()
-                .await
-                .map_err(|e| CliError::Transport {
-                    transport: "ble",
-                    message: format!("BLE 连接 {device_label} 失败: {e}"),
-                })?;
+            let conn_timeout = timeout.max(Duration::from_secs(5));
+            let mut last_err = None;
+            for attempt in 0..2 {
+                match tokio::time::timeout(conn_timeout, peripheral.connect()).await {
+                    Ok(Ok(())) => {
+                        last_err = None;
+                        break;
+                    }
+                    Ok(Err(e)) => {
+                        last_err = Some(CliError::Transport {
+                            transport: "ble",
+                            message: format!("BLE 连接 {device_label} 失败: {e}"),
+                        });
+                    }
+                    Err(_) => {
+                        last_err = Some(CliError::Timeout(format!(
+                            "BLE 连接 {device_label} 超时"
+                        )));
+                    }
+                }
+                if attempt == 0 {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+            }
+            if let Some(err) = last_err {
+                return Err(err);
+            }
         }
 
         peripheral
@@ -244,6 +385,45 @@ impl BleTransport {
                 message: format!("订阅 RPC_TX 通知失败: {e}"),
             })?;
 
+        let mut notifications =
+            peripheral
+                .notifications()
+                .await
+                .map_err(|e| CliError::Transport {
+                    transport: "ble",
+                    message: format!("打开 BLE 通知流失败: {e}"),
+                })?;
+
+        let (rpc_notif_tx, rpc_notif_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (log_tx_broadcast, _) = broadcast::channel::<String>(512);
+        let alive = Arc::new(AtomicBool::new(true));
+
+        let rpc_tx_uuid = rpc_tx.uuid;
+        let log_tx_uuid = log_tx.as_ref().map(|c| c.uuid);
+        let log_broadcast_bg = log_tx_broadcast.clone();
+        let alive_bg = Arc::clone(&alive);
+
+        let reader_handle = tokio::spawn(async move {
+            let mut partial_log = String::new();
+            while let Some(notif) = notifications.next().await {
+                if notif.uuid == rpc_tx_uuid {
+                    let _ = rpc_notif_tx.send(notif.value);
+                } else if Some(notif.uuid) == log_tx_uuid {
+                    partial_log.push_str(&String::from_utf8_lossy(&notif.value));
+                    while let Some(pos) = partial_log.find('\n') {
+                        let line: String = partial_log.drain(..=pos).collect();
+                        let _ = log_broadcast_bg.send(line);
+                    }
+                    // Guard against unbounded growth if firmware sends non-newline garbage.
+                    if partial_log.len() > 8192 {
+                        let chunk = std::mem::take(&mut partial_log);
+                        let _ = log_broadcast_bg.send(chunk);
+                    }
+                }
+            }
+            alive_bg.store(false, Ordering::Release);
+        });
+
         Ok(Self {
             peripheral,
             device_label,
@@ -251,14 +431,46 @@ impl BleTransport {
             rpc_tx,
             log_tx,
             stream_rx,
-            timeout,
             next_id: AtomicU64::new(1),
             rpc_lock: Mutex::new(()),
+            rpc_notif_rx: Mutex::new(rpc_notif_rx),
+            log_tx_broadcast,
+            log_sub_lock: Mutex::new(()),
+            log_sub_count: AtomicUsize::new(0),
+            alive,
+            reader_task: Mutex::new(Some(reader_handle)),
         })
     }
 
-    async fn rpc_call(&self, method: &str, params: Value) -> Result<Value> {
+    pub fn device_label(&self) -> &str {
+        &self.device_label
+    }
+
+    pub async fn is_alive(&self) -> bool {
+        if !self.alive.load(Ordering::Acquire) {
+            return false;
+        }
+        let connected = self.peripheral.is_connected().await.unwrap_or(false);
+        if !connected {
+            self.alive.store(false, Ordering::Release);
+        }
+        connected
+    }
+
+    pub async fn rpc_call(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value> {
         let _guard = self.rpc_lock.lock().await;
+        if !self.is_alive().await {
+            return Err(CliError::Transport {
+                transport: "ble",
+                message: "BLE 连接已断开".into(),
+            });
+        }
+
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let req = RpcRequest {
             id,
@@ -268,55 +480,243 @@ impl BleTransport {
         let payload = serde_json::to_vec(&req).map_err(|e| CliError::Protocol(e.to_string()))?;
         let frames = encode_ble_frames(&payload, BLE_RPC_CHUNK_PAYLOAD);
 
-        let mut notifications =
-            self.peripheral
-                .notifications()
-                .await
-                .map_err(|e| CliError::Transport {
-                    transport: "ble",
-                    message: format!("打开 BLE 通知流失败: {e}"),
-                })?;
+        // Drain any stale fragments left behind by a previously timed-out RPC call.
+        let mut rx = self.rpc_notif_rx.lock().await;
+        while rx.try_recv().is_ok() {}
 
         for frame in frames {
-            self.peripheral
+            if let Err(e) = self
+                .peripheral
                 .write(&self.rpc_rx, &frame, WriteType::WithResponse)
                 .await
-                .map_err(|e| CliError::Transport {
+            {
+                if !self.peripheral.is_connected().await.unwrap_or(false) {
+                    self.alive.store(false, Ordering::Release);
+                }
+                return Err(CliError::Transport {
                     transport: "ble",
                     message: format!("BLE 写入 RPC 帧失败: {e}"),
-                })?;
+                });
+            }
         }
 
         let mut reassembler = BleFrameReassembler::default();
-        let rpc_tx_uuid = self.rpc_tx.uuid;
-
         let resp_fut = async {
-            while let Some(notif) = notifications.next().await {
-                if notif.uuid != rpc_tx_uuid {
-                    continue;
-                }
-                if let Some(full_bytes) = reassembler.push(&notif.value)? {
-                    let resp: RpcResponse = serde_json::from_slice(&full_bytes)
-                        .map_err(|e| CliError::Protocol(format!("BLE RPC JSON 解析失败: {e}")))?;
+            while let Some(bytes) = rx.recv().await {
+                if let Some(full_bytes) = reassembler.push(&bytes)? {
+                    let resp: RpcResponse = serde_json::from_slice(&full_bytes).map_err(|e| {
+                        CliError::Protocol(format!("BLE RPC JSON 解析失败: {e}"))
+                    })?;
                     if resp.id == id {
                         return resp.into_result();
                     }
                 }
             }
+            self.alive.store(false, Ordering::Release);
             Err(CliError::Transport {
                 transport: "ble",
                 message: "BLE 通知流已意外关闭".into(),
             })
         };
 
-        tokio::time::timeout(self.timeout, resp_fut)
+        tokio::time::timeout(timeout, resp_fut)
             .await
             .map_err(|_| {
                 CliError::Timeout(format!(
                     "BLE RPC `{method}` 在 {:.1}s 内未收到响应",
-                    self.timeout.as_secs_f64()
+                    timeout.as_secs_f64()
                 ))
             })?
+    }
+
+    pub async fn push_text_stream(
+        &self,
+        source_label: &str,
+        text: &str,
+        timeout: Duration,
+    ) -> Result<()> {
+        if let Some(stream_char) = &self.stream_rx {
+            if !self.is_alive().await {
+                return Err(CliError::Transport {
+                    transport: "ble",
+                    message: "BLE 连接已断开".into(),
+                });
+            }
+            let payload = serde_json::to_vec(&json!({
+                "source": source_label,
+                "text": text,
+            }))
+            .map_err(|e| CliError::Protocol(e.to_string()))?;
+            for frame in encode_ble_frames(&payload, BLE_RPC_CHUNK_PAYLOAD) {
+                self.peripheral
+                    .write(stream_char, &frame, WriteType::WithoutResponse)
+                    .await
+                    .map_err(|e| CliError::Transport {
+                        transport: "ble",
+                        message: format!("BLE 写入文本流失败: {e}"),
+                    })?;
+            }
+            Ok(())
+        } else {
+            self.rpc_call(
+                "stream.push",
+                json!({
+                    "source": source_label,
+                    "text": text,
+                }),
+                timeout,
+            )
+            .await?;
+            Ok(())
+        }
+    }
+
+    pub async fn acquire_log_stream(
+        &self,
+        tail_lines: usize,
+        timeout: Duration,
+    ) -> Result<broadcast::Receiver<String>> {
+        let log_char = self.log_tx.as_ref().ok_or_else(|| CliError::Transport {
+            transport: "ble",
+            message: format!("设备不支持 BLE 日志流特征值 ({BLE_CHAR_LOG_TX_UUID})"),
+        })?;
+
+        let _lock = self.log_sub_lock.lock().await;
+        // Subscribe to broadcast channel BEFORE enabling firmware notifications so no tail lines are lost.
+        let rx = self.log_tx_broadcast.subscribe();
+        let prev = self.log_sub_count.fetch_add(1, Ordering::AcqRel);
+        if prev == 0 {
+            if let Err(e) = self.peripheral.subscribe(log_char).await {
+                self.log_sub_count.fetch_sub(1, Ordering::AcqRel);
+                return Err(CliError::Transport {
+                    transport: "ble",
+                    message: format!("订阅 BLE 日志特征值失败: {e}"),
+                });
+            }
+        }
+        let _ = self
+            .rpc_call(
+                "logs.subscribe",
+                json!({ "enabled": true, "tail": tail_lines }),
+                timeout,
+            )
+            .await;
+        Ok(rx)
+    }
+
+    pub async fn release_log_stream(&self, timeout: Duration) {
+        let _lock = self.log_sub_lock.lock().await;
+        let prev = self.log_sub_count.load(Ordering::Acquire);
+        if prev == 0 {
+            return;
+        }
+        let remaining = self.log_sub_count.fetch_sub(1, Ordering::AcqRel) - 1;
+        if remaining == 0 {
+            let _ = self
+                .rpc_call("logs.subscribe", json!({ "enabled": false }), timeout)
+                .await;
+            if let Some(log_char) = &self.log_tx {
+                let _ = self.peripheral.unsubscribe(log_char).await;
+            }
+        }
+    }
+
+    pub async fn disconnect(&self) {
+        self.alive.store(false, Ordering::Release);
+        if let Some(handle) = self.reader_task.lock().await.take() {
+            handle.abort();
+        }
+        if let Some(log_char) = &self.log_tx {
+            let _ = self.peripheral.unsubscribe(log_char).await;
+        }
+        let _ = self.peripheral.unsubscribe(&self.rpc_tx).await;
+        let _ = self.peripheral.disconnect().await;
+    }
+}
+
+#[async_trait]
+impl BleSessionOps for BleDirectClient {
+    fn device_label(&self) -> String {
+        self.device_label.clone()
+    }
+
+    async fn is_alive(&self) -> bool {
+        BleDirectClient::is_alive(self).await
+    }
+
+    async fn rpc_call(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
+        BleDirectClient::rpc_call(self, method, params, timeout).await
+    }
+
+    async fn push_text_stream(
+        &self,
+        source_label: &str,
+        text: &str,
+        timeout: Duration,
+    ) -> Result<()> {
+        BleDirectClient::push_text_stream(self, source_label, text, timeout).await
+    }
+
+    async fn acquire_log_stream(
+        &self,
+        tail_lines: usize,
+        timeout: Duration,
+    ) -> Result<broadcast::Receiver<String>> {
+        BleDirectClient::acquire_log_stream(self, tail_lines, timeout).await
+    }
+
+    async fn release_log_stream(&self, timeout: Duration) {
+        BleDirectClient::release_log_stream(self, timeout).await
+    }
+
+    async fn disconnect(&self) {
+        BleDirectClient::disconnect(self).await
+    }
+}
+
+enum BleBackend {
+    Direct(Arc<BleDirectClient>),
+    Daemon(BleDaemonClient),
+}
+
+/// Bluetooth Low Energy (BLE GATT) transport backed by a persistent local session daemon
+/// (keeps BLE active across CLI invocations, auto-disconnecting after 3 minutes of inactivity).
+pub struct BleTransport {
+    backend: BleBackend,
+    device_label: String,
+    timeout: Duration,
+}
+
+impl BleTransport {
+    pub async fn connect(target: Option<String>, timeout: Duration) -> Result<Self> {
+        let disable_daemon = std::env::var("CODE_BUDDY_BLE_NO_DAEMON")
+            .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+            .unwrap_or(false);
+
+        if disable_daemon {
+            let direct = Arc::new(BleDirectClient::connect(target, timeout).await?);
+            let label = direct.device_label().to_string();
+            return Ok(Self {
+                backend: BleBackend::Direct(direct),
+                device_label: label,
+                timeout,
+            });
+        }
+
+        let daemon_client = ble_daemon::connect_or_spawn(target, timeout).await?;
+        let label = daemon_client.device_label().to_string();
+        Ok(Self {
+            backend: BleBackend::Daemon(daemon_client),
+            device_label: label,
+            timeout,
+        })
+    }
+
+    async fn rpc_call(&self, method: &str, params: Value) -> Result<Value> {
+        match &self.backend {
+            BleBackend::Direct(d) => d.rpc_call(method, params, self.timeout).await,
+            BleBackend::Daemon(c) => c.rpc_call(method, params, self.timeout).await,
+        }
     }
 }
 
@@ -503,91 +903,37 @@ impl DeviceTransport for BleTransport {
         tx: mpsc::Sender<LogLine>,
         cancel: CancellationToken,
     ) -> Result<()> {
-        let log_char = self.log_tx.as_ref().ok_or_else(|| CliError::Transport {
-            transport: "ble",
-            message: format!("设备不支持 BLE 日志流特征值 ({BLE_CHAR_LOG_TX_UUID})"),
-        })?;
-
-        self.peripheral
-            .subscribe(log_char)
-            .await
-            .map_err(|e| CliError::Transport {
-                transport: "ble",
-                message: format!("订阅 BLE 日志特征值失败: {e}"),
-            })?;
-
-        let _ = self
-            .rpc_call("logs.subscribe", json!({ "enabled": true, "tail": tail_lines }))
-            .await;
-
-        let mut notifications =
-            self.peripheral
-                .notifications()
-                .await
-                .map_err(|e| CliError::Transport {
-                    transport: "ble",
-                    message: format!("打开 BLE 日志流失败: {e}"),
-                })?;
-
-        let log_uuid = log_char.uuid;
-        let mut partial = String::new();
-
-        loop {
-            let next_evt = tokio::select! {
-                _ = cancel.cancelled() => break,
-                evt = notifications.next() => evt,
-            };
-            let Some(notif) = next_evt else {
-                break;
-            };
-            if notif.uuid != log_uuid {
-                continue;
-            }
-            partial.push_str(&String::from_utf8_lossy(&notif.value));
-            while let Some(pos) = partial.find('\n') {
-                let line = partial.drain(..=pos).collect::<String>();
-                if tx.send(LogLine::parse_espidf(&line)).await.is_err() {
-                    let _ = self.rpc_call("logs.subscribe", json!({ "enabled": false })).await;
-                    let _ = self.peripheral.unsubscribe(log_char).await;
-                    return Ok(());
+        match &self.backend {
+            BleBackend::Direct(d) => {
+                let mut rx = d.acquire_log_stream(tail_lines, self.timeout).await?;
+                loop {
+                    let evt = tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        res = rx.recv() => res,
+                    };
+                    match evt {
+                        Ok(line) => {
+                            if tx.send(LogLine::parse_espidf(&line)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
                 }
+                d.release_log_stream(Duration::from_secs(2)).await;
+                Ok(())
             }
+            BleBackend::Daemon(c) => c.stream_logs(tail_lines, tx, cancel).await,
         }
-
-        let _ = self
-            .rpc_call("logs.subscribe", json!({ "enabled": false }))
-            .await;
-        let _ = self.peripheral.unsubscribe(log_char).await;
-        Ok(())
     }
 
     async fn push_text_stream(&self, source_label: &str, text: &str) -> Result<()> {
-        if let Some(stream_char) = &self.stream_rx {
-            let payload = serde_json::to_vec(&json!({
-                "source": source_label,
-                "text": text,
-            }))
-            .map_err(|e| CliError::Protocol(e.to_string()))?;
-            for frame in encode_ble_frames(&payload, BLE_RPC_CHUNK_PAYLOAD) {
-                self.peripheral
-                    .write(stream_char, &frame, WriteType::WithoutResponse)
-                    .await
-                    .map_err(|e| CliError::Transport {
-                        transport: "ble",
-                        message: format!("BLE 写入文本流失败: {e}"),
-                    })?;
+        match &self.backend {
+            BleBackend::Direct(d) => d.push_text_stream(source_label, text, self.timeout).await,
+            BleBackend::Daemon(c) => {
+                c.push_text_stream(source_label, text, self.timeout).await
             }
-            Ok(())
-        } else {
-            self.rpc_call(
-                "stream.push",
-                json!({
-                    "source": source_label,
-                    "text": text,
-                }),
-            )
-            .await?;
-            Ok(())
         }
     }
 

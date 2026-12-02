@@ -1,4 +1,5 @@
 pub mod ble;
+pub mod ble_daemon;
 pub mod usb;
 pub mod wifi;
 

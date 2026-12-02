@@ -24,6 +24,13 @@ const HOOK_MARKER: &str = "agent emit --agent";
 const AGY_HOOK_KEY: &str = "code-buddy-agent-monitor";
 const MAX_PUSH_ITEMS: usize = 16; // 4 pages x 4 tasks per page
 const AUTO_PRUNE_DONE_THRESHOLD: usize = 12;
+const IGNORED_SESSION_TTL: Duration = Duration::from_secs(30 * 60);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IngestOutcome {
+    Updated(String),
+    Ignored(String),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -180,7 +187,7 @@ fn build_emit_command(
     stdout_json: Option<&str>,
 ) -> String {
     let mut cmd = format!(
-        "{} agent emit --agent {} --event {} --host {} --port {}",
+        "{} agent emit --agent {} --event {} --hub-host {} --hub-port {}",
         shell_quote(bin),
         agent.as_str(),
         event,
@@ -635,16 +642,16 @@ fn run_init(args: AgentInitArgs, global: &GlobalArgs) -> Result<()> {
             }
         } else {
             let bak = match agent {
-                AgentKind::Codex => install_codex_hooks(&path, &bin, &args.host, args.port)?,
-                AgentKind::Zcode => install_zcode_hooks(&path, &bin, &args.host, args.port)?,
-                AgentKind::Agy => install_agy_hooks(&path, &bin, &args.host, args.port)?,
+                AgentKind::Codex => install_codex_hooks(&path, &bin, &args.hub_host, args.hub_port)?,
+                AgentKind::Zcode => install_zcode_hooks(&path, &bin, &args.hub_host, args.hub_port)?,
+                AgentKind::Agy => install_agy_hooks(&path, &bin, &args.hub_host, args.hub_port)?,
             };
             results.push(json!({
                 "agent": agent.as_str(),
                 "action": "install",
                 "config_path": path.display().to_string(),
                 "backup_path": bak.as_ref().map(|p| p.display().to_string()),
-                "endpoint": format!("http://{}:{}", args.host, args.port),
+                "endpoint": format!("http://{}:{}", args.hub_host, args.hub_port),
             }));
             if !global.json {
                 ui::success(&format!(
@@ -672,11 +679,17 @@ fn run_init(args: AgentInitArgs, global: &GlobalArgs) -> Result<()> {
         if targets.contains(&AgentKind::Zcode) {
             ui::warn("ZCode Desktop / CLI 提示: 配置已写入 ~/.zcode/cli/config.json 的 hooks.events 且开启 enabled=true；请在 ZCode 中执行 `/reload` 或重启 ZCode Desktop（可在 Settings → Hooks 检查）。");
         }
+        let serve_hint = if args.hub_port == 17890 && args.hub_host == "127.0.0.1" {
+            "code-buddy agent serve".to_string()
+        } else {
+            format!(
+                "code-buddy agent serve --hub-host {} --hub-port {}",
+                args.hub_host, args.hub_port
+            )
+        };
         ui::info(&format!(
             "默认不开启后台服务；需要推送到 Note 4 桌面 2 时运行: {}",
-            format!("code-buddy agent serve --port {}", args.port)
-                .cyan()
-                .bold()
+            serve_hint.cyan().bold()
         ));
     }
 
@@ -701,7 +714,7 @@ async fn run_emit(args: AgentEmitArgs) -> Result<()> {
     // an offline local hub fails in <5ms and never stalls the agent loop.
     let url = format!(
         "http://{}:{}/hook/{}?event={}",
-        args.host, args.port, args.agent, args.event
+        args.hub_host, args.hub_port, args.agent, args.event
     );
     if let Ok(client) = reqwest::Client::builder()
         .no_proxy()
@@ -751,6 +764,7 @@ impl AgentTaskRecord {
 
 pub struct AgentHubState {
     tasks: HashMap<String, AgentTaskRecord>,
+    ignored_sessions: HashMap<String, Instant>,
     done_ttl: Duration,
     pending_reset_page: bool,
 }
@@ -759,6 +773,7 @@ impl AgentHubState {
     pub fn new(done_ttl: Duration) -> Self {
         Self {
             tasks: HashMap::new(),
+            ignored_sessions: HashMap::new(),
             done_ttl,
             pending_reset_page: false,
         }
@@ -814,20 +829,31 @@ impl AgentHubState {
         if self.tasks.len() > AUTO_PRUNE_DONE_THRESHOLD {
             self.tasks.retain(|_, t| t.status != TaskStatus::Done);
         }
+        self.ignored_sessions
+            .retain(|_, ts| now.saturating_duration_since(*ts) <= IGNORED_SESSION_TTL);
         self.tasks.len() != before
     }
 
     pub fn clear(&mut self, all: bool) {
         if all {
             self.tasks.clear();
+            self.ignored_sessions.clear();
         } else {
             self.tasks.retain(|_, t| t.status != TaskStatus::Done);
         }
         self.pending_reset_page = true;
     }
 
-    pub fn ingest_hook(&mut self, agent: AgentKind, event_hint: &str, payload: &Value) -> String {
+    pub fn ingest_hook(
+        &mut self,
+        agent: AgentKind,
+        event_hint: &str,
+        payload: &Value,
+    ) -> IngestOutcome {
         let now = Instant::now();
+        self.ignored_sessions
+            .retain(|_, ts| now.saturating_duration_since(*ts) <= IGNORED_SESSION_TTL);
+
         let event = first_str(payload, &["hookEventName", "hook_event_name", "event"])
             .unwrap_or(event_hint);
 
@@ -854,7 +880,51 @@ impl AgentHubState {
             .and_then(|p| Path::new(p).file_name().and_then(|n| n.to_str()))
             .map(|s| s.to_string());
 
-        let prompt_title = extract_prompt_title(payload);
+        let raw_prompt = extract_raw_prompt(payload);
+        let prompt_title = raw_prompt.map(|raw| compact_one_line(raw, 48));
+
+        // 1. Filter out app-generated / internal / background / subagent sessions across
+        //    Codex Desktop, ZCode, and Antigravity (e.g. Codex Desktop's post-turn
+        //    "This is an app-generated request for a suggested..." helper conversation).
+        if let Some(reason) = detect_internal_hook_reason(payload, raw_prompt) {
+            if !self.tasks.contains_key(&key) {
+                self.ignored_sessions.insert(key.clone(), now);
+            }
+            return IngestOutcome::Ignored(format!(
+                "[{}] 忽略内置/非用户请求 ({event}): {reason}",
+                agent.short_label()
+            ));
+        }
+
+        // 2. If this session was already marked internal/synthetic, ignore follow-up events
+        //    unless a genuine user prompt explicitly arrives on this session.
+        if self.ignored_sessions.contains_key(&key) {
+            let revived_by_user_prompt = matches!(
+                event,
+                "UserPromptSubmit" | "PreInvocation" | "PreModelRequest"
+            ) && raw_prompt.is_some();
+            if revived_by_user_prompt {
+                self.ignored_sessions.remove(&key);
+            } else {
+                return IngestOutcome::Ignored(format!(
+                    "[{}] 忽略已过滤会话的后续事件 ({event})",
+                    agent.short_label()
+                ));
+            }
+        }
+
+        // 3. Do not materialize empty/phantom task cards on bare `SessionStart` (e.g. opening
+        //    an idle composer tab or pre-warming an internal helper thread) or orphan `Stop` /
+        //    `SessionEnd` events that never carried a user prompt.
+        if !self.tasks.contains_key(&key) && prompt_title.is_none() {
+            if matches!(event, "SessionStart" | "Stop" | "SessionEnd") {
+                return IngestOutcome::Ignored(format!(
+                    "[{}] 忽略无用户输入的会话边界事件 ({event})",
+                    agent.short_label()
+                ));
+            }
+        }
+
         let tool_name = extract_tool_name(payload);
         let tool_summary = extract_tool_summary(payload);
         let err_msg = first_str(payload, &["error", "error_message", "reason"]);
@@ -1010,7 +1080,7 @@ impl AgentHubState {
         if self.tasks.len() > AUTO_PRUNE_DONE_THRESHOLD {
             self.tasks.retain(|_, t| t.status != TaskStatus::Done);
         }
-        summary
+        IngestOutcome::Updated(summary)
     }
 
     pub fn build_device_payload(
@@ -1163,12 +1233,144 @@ fn extract_cwd(val: &Value) -> Option<&str> {
         .and_then(|v| v.as_str())
 }
 
-fn extract_prompt_title(val: &Value) -> Option<String> {
-    let raw = first_str(
+fn extract_raw_prompt(val: &Value) -> Option<&str> {
+    first_str(
         val,
         &["lastUserInput", "prompt", "user_prompt", "userPrompt", "input"],
-    )?;
-    Some(compact_one_line(raw, 48))
+    )
+}
+
+/// Detect whether a hook payload belongs to an app-generated, background, compaction,
+/// or subagent utility request rather than a user-initiated conversation.
+fn detect_internal_hook_reason(payload: &Value, raw_prompt: Option<&str>) -> Option<String> {
+    // 1. Explicit boolean flags for internal/background/subagent/app-generated requests
+    for key in [
+        "is_internal",
+        "isInternal",
+        "internal",
+        "is_background",
+        "isBackground",
+        "background",
+        "is_subagent",
+        "isSubagent",
+        "app_generated",
+        "appGenerated",
+        "is_app_generated",
+        "isAppGenerated",
+        "ephemeral",
+        "is_ephemeral",
+        "isEphemeral",
+    ] {
+        if payload.get(key).and_then(|v| v.as_bool()) == Some(true) {
+            return Some(format!("payload.{key}=true"));
+        }
+    }
+
+    // 2. Explicit parent/subagent linkage fields (ZCode / Claude-style / AGY subagents)
+    for key in [
+        "parent_session_id",
+        "parentSessionId",
+        "parent_conversation_id",
+        "parentConversationId",
+        "parent_thread_id",
+        "parentThreadId",
+        "subagent_id",
+        "subagentId",
+        "subagent_type",
+        "subagentType",
+    ] {
+        if let Some(v) = payload.get(key).and_then(|v| v.as_str()) {
+            if !v.trim().is_empty() {
+                return Some(format!("subagent ({key})"));
+            }
+        }
+    }
+
+    // 3. Structured source / origin / session-type markers
+    for key in [
+        "source",
+        "origin",
+        "initiator",
+        "trigger",
+        "session_type",
+        "sessionType",
+        "request_source",
+        "requestSource",
+    ] {
+        if let Some(v) = payload.get(key).and_then(|v| v.as_str()) {
+            let lower = v.trim().to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "app"
+                    | "app_generated"
+                    | "app-generated"
+                    | "internal"
+                    | "system"
+                    | "background"
+                    | "subagent"
+                    | "suggestion"
+                    | "suggested_prompt"
+                    | "title"
+                    | "title_generation"
+                    | "compact"
+                    | "compaction"
+                    | "auto_compact"
+                    | "memory"
+                    | "warmup"
+                    | "ephemeral"
+                    | "synthetic"
+                    | "automation"
+                    | "cron"
+                    | "scheduled"
+            ) {
+                return Some(format!("{key}={v}"));
+            }
+        }
+    }
+
+    // 4. Known app-generated / synthetic prompt boilerplate prefixes
+    if let Some(raw) = raw_prompt {
+        if is_internal_prompt_text(raw) {
+            return Some(compact_one_line(raw, 42));
+        }
+    }
+
+    None
+}
+
+fn is_internal_prompt_text(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+
+    // Exact warmup probes used by subagent runtimes
+    if lower == "warmup" {
+        return true;
+    }
+
+    const INTERNAL_PREFIXES: &[&str] = &[
+        // Codex Desktop app-generated helper conversations (suggested follow-ups, titles, summaries)
+        "this is an app-generated request",
+        "app-generated request",
+        "generate a concise, single-line task title",
+        "generate a concise title for",
+        "generate a short title for",
+        "generate a title for this",
+        "create a concise title for",
+        "write a concise, 2-5 word title",
+        "generate a 2-5 word title",
+        "suggest 1-3 concise follow-up",
+        "generate suggested follow-up",
+        // ZCode / Claude Code / Antigravity internal system / command wrappers
+        "<local-command-caveat>",
+        "<system_message>",
+        "<system-reminder>",
+        "[message] timestamp=",
+    ];
+
+    INTERNAL_PREFIXES.iter().any(|prefix| lower.starts_with(prefix))
 }
 
 fn extract_tool_name(val: &Value) -> Option<String> {
@@ -1237,7 +1439,7 @@ fn compact_one_line(s: &str, max_chars: usize) -> String {
 }
 
 async fn run_serve(args: AgentServeArgs, global: &GlobalArgs) -> Result<()> {
-    let bind_addr = format!("{}:{}", args.host, args.port);
+    let bind_addr = format!("{}:{}", args.hub_host, args.hub_port);
     let listener = TcpListener::bind(&bind_addr).await.map_err(|e| {
         CliError::Config(format!("无法监听本地聚合服务地址 {bind_addr}: {e}"))
     })?;
@@ -1551,16 +1753,37 @@ async fn handle_http_or_ws(
         if let Some(agent) = AgentKind::from_str_loose(agent_slug) {
             let event_hint = parse_query_param(query, "event").unwrap_or_default();
             let parsed: Value = serde_json::from_slice(body_slice).unwrap_or_else(|_| json!({}));
-            let (summary, payload) = {
+            let outcome = {
                 let mut st = state.lock().await;
-                let s = st.ingest_hook(agent, &event_hint, &parsed);
-                let p = st.build_device_payload(&plugin_id, slot, ttl_sec, true);
-                (s, p)
+                match st.ingest_hook(agent, &event_hint, &parsed) {
+                    IngestOutcome::Updated(s) => {
+                        let p = st.build_device_payload(&plugin_id, slot, ttl_sec, true);
+                        Ok((s, p))
+                    }
+                    IngestOutcome::Ignored(reason) => Err(reason),
+                }
             };
             let ts = Local::now().format("%H:%M:%S");
-            println!("{} {} {}", format!("[{ts}]").dimmed(), "HOOK".green().bold(), summary);
-            let _ = ws_tx.send(payload.to_string());
-            notify.notify_one();
+            match outcome {
+                Ok((summary, payload)) => {
+                    println!(
+                        "{} {} {}",
+                        format!("[{ts}]").dimmed(),
+                        "HOOK".green().bold(),
+                        summary
+                    );
+                    let _ = ws_tx.send(payload.to_string());
+                    notify.notify_one();
+                }
+                Err(reason) => {
+                    println!(
+                        "{} {} {}",
+                        format!("[{ts}]").dimmed(),
+                        "SKIP".dimmed(),
+                        reason.dimmed()
+                    );
+                }
+            }
             ("200 OK", json!({ "ok": true }))
         } else {
             (
@@ -1734,5 +1957,115 @@ mod tests {
         let items = payload["items"].as_array().unwrap();
         assert_eq!(items.len(), 10);
         assert!(items.iter().all(|it| it["status"] != "done"));
+    }
+
+    #[test]
+    fn filters_codex_app_generated_and_internal_helper_sessions() {
+        let mut hub = AgentHubState::new(Duration::from_secs(180));
+
+        // Real user conversation in Codex
+        assert!(matches!(
+            hub.ingest_hook(AgentKind::Codex, "SessionStart", &json!({"session_id": "u1", "cwd": "/repo/note4"})),
+            IngestOutcome::Ignored(_)
+        ));
+        assert!(matches!(
+            hub.ingest_hook(
+                AgentKind::Codex,
+                "UserPromptSubmit",
+                &json!({"session_id": "u1", "prompt": "修复 BLE 扫描偶发失败"})
+            ),
+            IngestOutcome::Updated(_)
+        ));
+        assert!(matches!(
+            hub.ingest_hook(AgentKind::Codex, "Stop", &json!({"session_id": "u1"})),
+            IngestOutcome::Updated(_)
+        ));
+
+        // Codex Desktop post-turn app-generated suggested follow-up conversation
+        assert!(matches!(
+            hub.ingest_hook(AgentKind::Codex, "SessionStart", &json!({"session_id": "app-1", "cwd": "/repo/note4"})),
+            IngestOutcome::Ignored(_)
+        ));
+        assert!(matches!(
+            hub.ingest_hook(
+                AgentKind::Codex,
+                "UserPromptSubmit",
+                &json!({"session_id": "app-1", "prompt": "This is an app-generated request for a suggested follow-up prompt based on the conversation."})
+            ),
+            IngestOutcome::Ignored(_)
+        ));
+        assert!(matches!(
+            hub.ingest_hook(AgentKind::Codex, "PreToolUse", &json!({"session_id": "app-1", "tool_name": "read_file"})),
+            IngestOutcome::Ignored(_)
+        ));
+        assert!(matches!(
+            hub.ingest_hook(AgentKind::Codex, "Stop", &json!({"session_id": "app-1"})),
+            IngestOutcome::Ignored(_)
+        ));
+
+        // Codex ephemeral title generator
+        assert!(matches!(
+            hub.ingest_hook(
+                AgentKind::Codex,
+                "UserPromptSubmit",
+                &json!({"session_id": "title-1", "prompt": "Generate a concise, single-line task title for the following prompt"})
+            ),
+            IngestOutcome::Ignored(_)
+        ));
+
+        // Even if an app-generated prompt arrives on the SAME session_id as a real user task,
+        // it must not overwrite or remove the user's real task.
+        assert!(matches!(
+            hub.ingest_hook(
+                AgentKind::Codex,
+                "UserPromptSubmit",
+                &json!({"session_id": "u1", "prompt": "This is an app-generated request for a suggested title"})
+            ),
+            IngestOutcome::Ignored(_)
+        ));
+
+        let payload = hub.build_device_payload("desktop2_agent", None, 90, true);
+        let items = payload["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["title"], "修复 BLE 扫描偶发失败");
+        assert_eq!(items[0]["status"], "done");
+    }
+
+    #[test]
+    fn filters_zcode_and_agy_subagent_compaction_and_system_hooks() {
+        let mut hub = AgentHubState::new(Duration::from_secs(180));
+
+        // ZCode compaction SessionStart & subagent events
+        assert!(matches!(
+            hub.ingest_hook(AgentKind::Zcode, "SessionStart", &json!({"session_id": "z-cmp", "source": "compact"})),
+            IngestOutcome::Ignored(_)
+        ));
+        assert!(matches!(
+            hub.ingest_hook(AgentKind::Zcode, "PreToolUse", &json!({"session_id": "z-sub", "parent_session_id": "z-main", "tool_name": "grep"})),
+            IngestOutcome::Ignored(_)
+        ));
+        assert!(matches!(
+            hub.ingest_hook(AgentKind::Zcode, "UserPromptSubmit", &json!({"session_id": "z-warm", "prompt": "warmup"})),
+            IngestOutcome::Ignored(_)
+        ));
+
+        // AGY subagent & system wakeup message
+        assert!(matches!(
+            hub.ingest_hook(AgentKind::Agy, "PreInvocation", &json!({"conversationId": "a-sub", "parentConversationId": "a-main", "lastUserInput": "Explore codebase"})),
+            IngestOutcome::Ignored(_)
+        ));
+        assert!(matches!(
+            hub.ingest_hook(AgentKind::Agy, "PreInvocation", &json!({"conversationId": "a-sys", "lastUserInput": "[Message] timestamp=2026-12-02 sender=task-1"})),
+            IngestOutcome::Ignored(_)
+        ));
+
+        // Bare SessionStart without user prompt creates no card
+        assert!(matches!(
+            hub.ingest_hook(AgentKind::Agy, "SessionStart", &json!({"conversationId": "a-empty"})),
+            IngestOutcome::Ignored(_)
+        ));
+
+        let payload = hub.build_device_payload("desktop2_agent", None, 90, true);
+        assert_eq!(payload["items"].as_array().unwrap().len(), 0);
     }
 }

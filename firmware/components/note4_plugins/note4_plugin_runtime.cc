@@ -119,19 +119,22 @@ int64_t NowMonotonicUs() {
 #endif
 }
 
-std::string FormatElapsedMmSs(uint64_t sec) {
-    char buf[24] = {};
+std::string FormatElapsedCompact(uint64_t sec) {
+    char buf[32] = {};
     const uint64_t h = sec / 3600ULL;
     const uint64_t m = (sec % 3600ULL) / 60ULL;
     const uint64_t s = sec % 60ULL;
     if (h > 0) {
-        std::snprintf(buf, sizeof(buf), "%llu:%02llu:%02llu",
+        std::snprintf(buf, sizeof(buf), "%lluh%llum%llus",
                       static_cast<unsigned long long>(h),
                       static_cast<unsigned long long>(m),
                       static_cast<unsigned long long>(s));
-    } else {
-        std::snprintf(buf, sizeof(buf), "%02llu:%02llu",
+    } else if (m > 0) {
+        std::snprintf(buf, sizeof(buf), "%llum%llus",
                       static_cast<unsigned long long>(m),
+                      static_cast<unsigned long long>(s));
+    } else {
+        std::snprintf(buf, sizeof(buf), "%llus",
                       static_cast<unsigned long long>(s));
     }
     return buf;
@@ -938,7 +941,7 @@ void Note4DesktopPlugin::BuildLiveVarsLocked(
                 const uint64_t eff_sec =
                     static_cast<uint64_t>(item.elapsed_sec) +
                     (item.ticking ? delta_sec : 0ULL);
-                (*out)[prefix + "elapsed"] = FormatElapsedMmSs(eff_sec);
+                (*out)[prefix + "elapsed"] = FormatElapsedCompact(eff_sec);
             }
         } else {
             (*out)[prefix + "present"] = "0";

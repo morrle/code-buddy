@@ -10,11 +10,13 @@
 - **多通道连接（BLE / Wi-Fi / USB）**
   - `code-buddy scan` 自动发现 USB（`VID 0x303A / PID 0x1001`）、Wi-Fi（mDNS `_codebuddy._tcp.local.`）与蓝牙 BLE 设备
   - `code-buddy connect <usb|wifi|ble>` 一键连接并持久化默认配置（`~/.config/code-buddy/config.toml`），任意命令均可用 `-t/--transport` 临时覆盖
-- **设备控制与配置（`status` / `reboot` / `shutdown` / `wifi` / `location` / `refresh`）**
-  - `code-buddy status` 查看当前 CLI 连接链路状态、延迟、设备 Wi-Fi/BLE 状态与电量（支持 `--watch` / `--json`）
+  - **BLE 持久会话保活**：通过 BLE 连接后自动在后台保持活跃 GATT 连接，后续所有命令复用同一条链路免重连；执行 `code-buddy disconnect` 立即断开，或连续 **3 分钟（180s）无交互**时自动断开省电（可通过 `CODE_BUDDY_BLE_IDLE_SECS` 调整）
+- **设备控制与配置（`status` / `reboot` / `shutdown` / `wifi` / `location` / `weather` / `refresh`）**
+  - `code-buddy status` 查看当前 CLI 连接链路状态、真实 RPC 延迟、BLE 持久会话剩余倒计时、设备 Wi-Fi/BLE 状态与电量（支持 `--watch` / `--json`）
   - `code-buddy reboot` / `code-buddy shutdown` 远程重启或关机（关机默认二次确认，支持 `-y`）
   - `code-buddy wifi set/status/scan/clear` 直接在 CLI 为设备配置 Wi-Fi 联网、扫描热点或切换省电/常连/离线模式
   - `code-buddy location set/get/search` 配置天气地址与经纬度（内置国内/全球常用城市离线坐标库 + Open-Meteo 地理编码自动解析）
+  - `code-buddy weather set/status/clear` 配置和风天气 JWT 认证凭据（API Host / 开发者 ID / 项目 ID / 凭据 ID / Ed25519 私钥）
   - `code-buddy refresh`（别名 `sync`）立即触发设备联网同步时间、天气、谨言与桌面插件数据
 - **完整硬件与资源状态查询（`info`）**
   - 输出芯片规格、**全部 MAC 地址**（Wi-Fi STA / Wi-Fi AP / BLE / Base eFuse MAC）、Flash/PSRAM/屏幕/RTC/音频/NFC 状态
@@ -32,6 +34,9 @@
   - **HTTP 流**：支持 SSE (`text/event-stream`) / 分块流与定时轮询 REST API（支持 `--json-path` 字段提取）
   - **WebSocket 流**：连接 `ws://` / `wss://` 实时转发文本帧（支持初始订阅消息、断线重连与 `--json-path`）
   - 自动清理 ANSI 颜色转义序列并校验可打印 UTF-8，确保墨水屏清晰显示
+- **多 Agent 任务看板接入与推送（`agent`）**
+  - `code-buddy agent init` 一键无损初始化、检查或卸载 **Codex (Desktop / CLI)**、**ZCode CLI** 与 **Antigravity (AGY)** 的 Hooks 配置（自动备份原配置为 `.code-buddy.bak`）
+  - `code-buddy agent serve`（别名 `agent hub`）按需启动本机轻量 HTTP/WebSocket 状态聚合服务，通过 **Wi-Fi / BLE / USB** 实时推送多 Agent 任务状态（待审批 / 待确认 / 异常中断 / 执行中 / 已完成）到设备桌面 2
 - **帮助与版本**
   - `code-buddy --help` / `code-buddy help <子命令>`、`code-buddy version` / `code-buddy --version`
 
@@ -106,7 +111,7 @@ code-buddy info --watch    # 每 3 秒动态刷新
 code-buddy info --json     # JSON 格式输出
 ```
 
-### 3. 备份固件包
+### 4. 备份固件包
 
 ```bash
 # 备份当前运行的固件镜像（自动生成 .sha256 文件）
@@ -119,7 +124,7 @@ code-buddy backup --scope full -o ./backup/note4_16mb.bin
 code-buddy backup --scope assets -o ./backup/assets.bin
 ```
 
-### 4. 导入与管理桌面插件
+### 5. 导入与管理桌面插件
 
 ```bash
 # 离线校验本地 .n4p 插件包或插件源码目录
@@ -141,7 +146,7 @@ code-buddy desktop import ../plugins/dist/my_desk.n4p --slot 5
 code-buddy desktop remove 2
 ```
 
-### 5. 类似 `tail -f` 查看固件日志
+### 6. 类似 `tail -f` 查看固件日志
 
 ```bash
 code-buddy logs                          # 默认 tail -f 实时跟踪
@@ -151,7 +156,7 @@ code-buddy logs -f --grep "Wi-Fi|sync"   # 正则过滤 + 本机时间戳
 code-buddy logs --no-follow -n 100       # 拉取最近 100 行后退出
 ```
 
-### 6. 推流到固件负一屏（日志 / HTTP / WebSocket）
+### 7. 推流到固件负一屏（日志 / HTTP / WebSocket）
 
 ```bash
 # 推送本地日志文件（tail -f）
@@ -180,10 +185,44 @@ code-buddy stream text "Build #42 succeeded!"
 code-buddy stream clear
 ```
 
-### 7. 帮助与版本
+### 8. 多 Agent 任务看板（桌面 2：`agent`）
+
+将本机运行的 **Codex (Desktop / CLI)**、**ZCode CLI** 与 **Antigravity (AGY)** 的任务状态实时聚合推送到 Note 4 桌面 2（支持 **Wi-Fi / BLE / USB** 全部通道；BLE 下依托持久会话代理，运行 `agent serve` 期间仍可并发执行 `status`、`logs` 等命令）：
+
+```bash
+# 1. 一键初始化全部支持的 Agent Hooks（无损合并并自动生成 .code-buddy.bak 备份）
+code-buddy agent init --all
+
+# 也可按需单独初始化、查看状态或卸载
+code-buddy agent init --codex --agy
+code-buddy agent init --status
+code-buddy agent init --remove --all
+
+# 自定义本地 Hub 地址/端口或 CLI 路径（默认 127.0.0.1:17890）
+code-buddy agent init --all --hub-host 127.0.0.1 --hub-port 17890
+
+# 2. 启动本机聚合服务并实时推送到桌面 2（默认监听 127.0.0.1:17890，每 45s 心跳校准）
+code-buddy agent serve
+
+# 预置 10 条示例任务（3 页），快速验证设备端翻页与状态样式
+code-buddy agent serve --demo
+
+# 常用可选参数：自定义端口、心跳、已完成保留时长、目标槽位或纯本地调试模式
+code-buddy agent serve --hub-port 17890 --heartbeat 45 --done-ttl 180
+code-buddy agent serve --slot 2 --plugin-id desktop2_agent
+code-buddy agent serve --no-device
+```
+
+本地聚合服务运行期间同时暴露轻量调试接口：
+- `GET http://127.0.0.1:17890/status` — 查看当前聚合的任务快照 JSON
+- `POST http://127.0.0.1:17890/clear`（追加 `?all=1` 清空全部）— 清理已完成任务
+- `ws://127.0.0.1:17890/ws` — 实时订阅状态变更广播
+
+### 9. 帮助与版本
 
 ```bash
 code-buddy --help
+code-buddy help agent
 code-buddy help desktop
 code-buddy version
 ```

@@ -129,6 +129,10 @@ pub enum Commands {
 
     /// 查看 CLI 版本、构建信息与支持的协议/连接方式
     Version,
+
+    /// [内部命令] 常驻 BLE 连接代理守护进程（无交互超时自动断开）
+    #[command(hide = true, name = "ble-daemon")]
+    BleDaemon(BleDaemonArgs),
 }
 
 #[derive(Debug, Args)]
@@ -638,12 +642,12 @@ pub struct AgentInitArgs {
     pub status: bool,
 
     /// 本地聚合服务监听地址（写入 Hook 上报目标）
-    #[arg(long, default_value = "127.0.0.1")]
-    pub host: String,
+    #[arg(long = "hub-host", default_value = "127.0.0.1")]
+    pub hub_host: String,
 
     /// 本地聚合服务监听端口（写入 Hook 上报目标）
-    #[arg(long, default_value_t = 17890)]
-    pub port: u16,
+    #[arg(long = "hub-port", default_value_t = 17890)]
+    pub hub_port: u16,
 
     /// 手动指定 code-buddy 可执行文件路径（默认使用当前 CLI 绝对路径）
     #[arg(long)]
@@ -653,12 +657,12 @@ pub struct AgentInitArgs {
 #[derive(Debug, Args)]
 pub struct AgentServeArgs {
     /// 聚合服务绑定地址（默认仅监听本机回环）
-    #[arg(long, default_value = "127.0.0.1")]
-    pub host: String,
+    #[arg(long = "hub-host", default_value = "127.0.0.1")]
+    pub hub_host: String,
 
     /// 聚合服务 HTTP/WebSocket 监听端口
-    #[arg(long, default_value_t = 17890)]
-    pub port: u16,
+    #[arg(long = "hub-port", default_value_t = 17890)]
+    pub hub_port: u16,
 
     /// 目标桌面插件 ID（默认 desktop2_agent）
     #[arg(long, default_value = "desktop2_agent")]
@@ -696,14 +700,105 @@ pub struct AgentEmitArgs {
     pub event: String,
 
     /// 本地聚合服务地址
-    #[arg(long, default_value = "127.0.0.1")]
-    pub host: String,
+    #[arg(long = "hub-host", default_value = "127.0.0.1")]
+    pub hub_host: String,
 
     /// 本地聚合服务端口
-    #[arg(long, default_value_t = 17890)]
-    pub port: u16,
+    #[arg(long = "hub-port", default_value_t = 17890)]
+    pub hub_port: u16,
 
     /// 可选：退出前向 stdout 打印指定 JSON（如 Antigravity 要求的 {} 或 {"decision":"allow"}）
     #[arg(long)]
     pub stdout_json: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct BleDaemonArgs {
+    /// 目标 BLE 设备名称、MAC 或 UUID
+    #[arg(long)]
+    pub target: Option<String>,
+
+    /// 无交互自动断开超时秒数（默认 180 秒 = 3 分钟）
+    #[arg(long, default_value_t = 180)]
+    pub idle_secs: u64,
+
+    /// 首次扫描与建连超时秒数
+    #[arg(long, default_value_t = 10)]
+    pub connect_timeout: u64,
+
+    /// 状态文件路径（默认与 config.toml 同目录）
+    #[arg(long)]
+    pub state_file: Option<PathBuf>,
+
+    /// 启动握手标记文件路径（内部使用）
+    #[arg(long)]
+    pub startup_file: Option<PathBuf>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn cli_definition_has_no_clap_conflicts() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn agent_subcommands_parse_without_global_flag_collision() {
+        let parsed = Cli::try_parse_from(["code-buddy", "agent", "init", "--all"]).unwrap();
+        assert!(parsed.global.host.is_none());
+        assert!(parsed.global.port.is_none());
+        match parsed.command {
+            Commands::Agent(AgentArgs {
+                command: AgentCommand::Init(init),
+            }) => {
+                assert!(init.all);
+                assert_eq!(init.hub_host, "127.0.0.1");
+                assert_eq!(init.hub_port, 17890);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let serve = Cli::try_parse_from([
+            "code-buddy",
+            "--host",
+            "192.168.1.42",
+            "agent",
+            "serve",
+            "--hub-port",
+            "18000",
+            "--demo",
+        ])
+        .unwrap();
+        assert_eq!(serve.global.host.as_deref(), Some("192.168.1.42"));
+        match serve.command {
+            Commands::Agent(AgentArgs {
+                command: AgentCommand::Serve(s),
+            }) => {
+                assert_eq!(s.hub_host, "127.0.0.1");
+                assert_eq!(s.hub_port, 18000);
+                assert!(s.demo);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let emit = Cli::try_parse_from([
+            "code-buddy",
+            "agent",
+            "emit",
+            "--agent",
+            "codex",
+            "--event",
+            "Stop",
+            "--hub-host",
+            "127.0.0.1",
+            "--hub-port",
+            "17890",
+        ])
+        .unwrap();
+        assert!(emit.global.host.is_none());
+        assert!(emit.global.port.is_none());
+    }
 }

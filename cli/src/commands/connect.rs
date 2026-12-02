@@ -7,8 +7,8 @@ use serde_json::json;
 use crate::cli::{ConnectArgs, ConnectTarget, GlobalArgs, ScanArgs, StatusArgs};
 use crate::config::{parse_host_port, CliConfig, ConnectionProfile};
 use crate::error::Result;
-use crate::protocol::DiscoveredDevice;
-use crate::transport::{ble, open_transport, usb, wifi};
+use crate::protocol::{DiscoveredDevice, TransportKind};
+use crate::transport::{ble, ble_daemon, open_transport, usb, wifi};
 use crate::ui;
 
 pub async fn run_scan(args: ScanArgs, global: &GlobalArgs) -> Result<()> {
@@ -127,6 +127,10 @@ pub async fn run_connect(args: ConnectArgs, global: &GlobalArgs) -> Result<()> {
         ConnectTarget::Ble { device } => ConnectionProfile::ble(device),
     };
 
+    if profile.transport != TransportKind::Ble {
+        let _ = ble_daemon::shutdown_daemon(false).await;
+    }
+
     let timeout = Duration::from_secs(global.timeout.max(1));
     let mut verified_info = None;
 
@@ -205,6 +209,16 @@ pub async fn run_connect(args: ConnectArgs, global: &GlobalArgs) -> Result<()> {
         );
     }
     ui::kv("配置文件", saved_path.display());
+    if profile.transport == TransportKind::Ble && !args.no_verify {
+        let idle_secs = ble_daemon::configured_idle_secs();
+        ui::kv(
+            "BLE 保活策略",
+            format!(
+                "已启用后台持久连接（连续 {} 分钟无交互自动断开，或运行 `code-buddy disconnect` 立即断开）",
+                idle_secs / 60
+            ),
+        );
+    }
     Ok(())
 }
 
@@ -213,10 +227,21 @@ pub async fn run_disconnect(global: &GlobalArgs) -> Result<()> {
     let prev = cfg.active.clone();
 
     if let Some(profile) = &prev {
-        let timeout = Duration::from_secs(global.timeout.min(5).max(1));
-        if let Ok(transport) = open_transport(profile, timeout).await {
-            let _ = transport.set_cli_connected(false).await;
+        if profile.transport == TransportKind::Ble {
+            // Stop persistent BLE daemon cleanly (it sends `session.set(false)` and disconnects GATT).
+            let stopped = ble_daemon::shutdown_daemon(true).await.unwrap_or(false);
+            if !stopped {
+                // Daemon already exited after idle timeout; nothing left to disconnect.
+            }
+        } else {
+            let _ = ble_daemon::shutdown_daemon(false).await;
+            let timeout = Duration::from_secs(global.timeout.min(5).max(1));
+            if let Ok(transport) = open_transport(profile, timeout).await {
+                let _ = transport.set_cli_connected(false).await;
+            }
         }
+    } else {
+        let _ = ble_daemon::shutdown_daemon(true).await;
     }
     cfg.clear_active()?;
 
@@ -283,14 +308,32 @@ async fn print_status_once(global: &GlobalArgs) -> Result<()> {
         return Ok(());
     };
 
-    let timeout = Duration::from_secs(global.timeout.min(5).max(1));
-    let started = Instant::now();
-    let (reachable, rtt_ms, probe_error) = match open_transport(&profile, timeout).await {
-        Ok(t) => match t.get_device_info().await {
-            Ok(info) => (Some(info), Some(started.elapsed().as_millis() as u64), None),
-            Err(e) => (None, None, Some(e.to_string())),
-        },
-        Err(e) => (None, None, Some(e.to_string())),
+    let timeout = if profile.transport == TransportKind::Ble {
+        Duration::from_secs(global.timeout.min(8).max(1))
+    } else {
+        Duration::from_secs(global.timeout.min(5).max(1))
+    };
+    let total_started = Instant::now();
+    let (reachable, rtt_ms, total_ms, probe_error) = match open_transport(&profile, timeout).await {
+        Ok(t) => {
+            let rpc_started = Instant::now();
+            match t.get_device_info().await {
+                Ok(info) => (
+                    Some(info),
+                    Some(rpc_started.elapsed().as_millis() as u64),
+                    Some(total_started.elapsed().as_millis() as u64),
+                    None,
+                ),
+                Err(e) => (None, None, None, Some(e.to_string())),
+            }
+        }
+        Err(e) => (None, None, None, Some(e.to_string())),
+    };
+
+    let ble_session = if profile.transport == TransportKind::Ble {
+        ble_daemon::query_daemon_status().await
+    } else {
+        None
     };
 
     if global.json {
@@ -300,7 +343,9 @@ async fn print_status_once(global: &GlobalArgs) -> Result<()> {
                 "connected": true,
                 "online": reachable.is_some(),
                 "rtt_ms": rtt_ms,
+                "total_ms": total_ms,
                 "profile": profile,
+                "ble_session": ble_session,
                 "error": probe_error,
                 "network": reachable.as_ref().map(|i| &i.network),
                 "battery": reachable.as_ref().map(|i| &i.resources.battery),
@@ -322,11 +367,33 @@ async fn print_status_once(global: &GlobalArgs) -> Result<()> {
     if let Some(at) = &profile.connected_at {
         ui::kv("配置时间", at);
     }
+    if let Some(sess) = &ble_session {
+        let extra = if sess.active_log_clients > 0 {
+            format!(" · {} 个日志流活跃", sess.active_log_clients)
+        } else {
+            format!(
+                " · 空闲 {}s/{}s 后自动断开",
+                sess.idle_remaining_secs, sess.idle_timeout_secs
+            )
+        };
+        ui::kv(
+            "BLE 持久会话",
+            format!(
+                "{} (PID {}{extra})",
+                "活跃保活中".green().bold(),
+                sess.pid
+            ),
+        );
+    }
 
     if let Some(info) = reachable {
-        let rtt = rtt_ms
-            .map(|ms| format!(" · 延迟 {ms} ms"))
-            .unwrap_or_default();
+        let rtt = match (rtt_ms, total_ms) {
+            (Some(rpc), Some(tot)) if tot > rpc + 120 => {
+                format!(" · 延迟 {rpc} ms (冷建连总耗时 {tot} ms)")
+            }
+            (Some(rpc), _) => format!(" · 延迟 {rpc} ms"),
+            _ => String::new(),
+        };
         ui::kv("链路状态", format!("{}{rtt}", "在线 ✓".green().bold()));
 
         ui::section("设备端网络连接与摘要");
