@@ -914,15 +914,37 @@ impl AgentHubState {
         }
 
         // 3. Do not materialize empty/phantom task cards on bare `SessionStart` (e.g. opening
-        //    an idle composer tab or pre-warming an internal helper thread) or orphan `Stop` /
-        //    `SessionEnd` events that never carried a user prompt.
+        //    an idle composer tab or pre-warming an internal helper thread), empty
+        //    `UserPromptSubmit`, orphan `Stop` / `SessionEnd` events without a user prompt,
+        //    or Codex Desktop internal background threads lacking both prompt and cwd
+        //    (which previously fell back to the placeholder title "Codex 任务").
         if !self.tasks.contains_key(&key) && prompt_title.is_none() {
-            if matches!(event, "SessionStart" | "Stop" | "SessionEnd") {
+            if matches!(
+                event,
+                "SessionStart" | "UserPromptSubmit" | "Stop" | "SessionEnd"
+            ) {
                 return IngestOutcome::Ignored(format!(
-                    "[{}] 忽略无用户输入的会话边界事件 ({event})",
+                    "[{}] 忽略无用户输入的会话事件 ({event})",
                     agent.short_label()
                 ));
             }
+            if agent == AgentKind::Codex && project_name.is_none() {
+                self.ignored_sessions.insert(key.clone(), now);
+                return IngestOutcome::Ignored(format!(
+                    "[{}] 忽略无提示词与工作区的内部任务 ({event})",
+                    agent.short_label()
+                ));
+            }
+        }
+
+        if agent == AgentKind::Codex && prompt_title.as_deref() == Some("Codex 任务") {
+            if !self.tasks.contains_key(&key) {
+                self.ignored_sessions.insert(key.clone(), now);
+            }
+            return IngestOutcome::Ignored(format!(
+                "[{}] 忽略内部占位标题任务 ({event}): Codex 任务",
+                agent.short_label()
+            ));
         }
 
         let tool_name = extract_tool_name(payload);
@@ -2010,6 +2032,25 @@ mod tests {
                 "UserPromptSubmit",
                 &json!({"session_id": "title-1", "prompt": "Generate a concise, single-line task title for the following prompt"})
             ),
+            IngestOutcome::Ignored(_)
+        ));
+
+        // Codex Desktop internal background thread with no prompt & no cwd (would fall back to "Codex 任务")
+        assert!(matches!(
+            hub.ingest_hook(AgentKind::Codex, "PostToolUse", &json!({"session_id": "bg-no-cwd", "tool_name": "exec"})),
+            IngestOutcome::Ignored(_)
+        ));
+        assert!(matches!(
+            hub.ingest_hook(AgentKind::Codex, "Stop", &json!({"session_id": "bg-no-cwd"})),
+            IngestOutcome::Ignored(_)
+        ));
+        // Empty UserPromptSubmit or literal "Codex 任务" title is also ignored
+        assert!(matches!(
+            hub.ingest_hook(AgentKind::Codex, "UserPromptSubmit", &json!({"session_id": "bg-empty", "prompt": ""})),
+            IngestOutcome::Ignored(_)
+        ));
+        assert!(matches!(
+            hub.ingest_hook(AgentKind::Codex, "UserPromptSubmit", &json!({"session_id": "bg-lit", "prompt": "Codex 任务"})),
             IngestOutcome::Ignored(_)
         ));
 
