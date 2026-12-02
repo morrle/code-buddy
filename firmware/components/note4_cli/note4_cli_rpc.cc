@@ -12,6 +12,7 @@
 #include "esp_idf_version.h"
 #include "esp_log.h"
 #include "esp_mac.h"
+#include "esp_memory_utils.h"
 #include "esp_ota_ops.h"
 #include "esp_spiffs.h"
 #include "esp_timer.h"
@@ -194,6 +195,113 @@ void DeferredWifiDisconnectTask(void* arg) {
 
 Note4CliRpc::Note4CliRpc(Note4CliHostCallbacks host) : host_(std::move(host)) {}
 
+Note4CliRpc::~Note4CliRpc() {
+    std::lock_guard<std::mutex> call_lock(exec_call_mutex_);
+    {
+        std::lock_guard<std::mutex> state_lock(exec_state_mutex_);
+        if (exec_task_ != nullptr) {
+            exec_stop_ = true;
+            if (exec_req_sem_ != nullptr) {
+                xSemaphoreGive(exec_req_sem_);
+            }
+        }
+    }
+    for (int i = 0; i < 100 && exec_running_.load(std::memory_order_acquire);
+         ++i) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    if (exec_req_sem_ != nullptr) {
+        vSemaphoreDelete(exec_req_sem_);
+        exec_req_sem_ = nullptr;
+    }
+    if (exec_done_sem_ != nullptr) {
+        vSemaphoreDelete(exec_done_sem_);
+        exec_done_sem_ = nullptr;
+    }
+}
+
+void Note4CliRpc::ExecTaskEntry(void* arg) {
+    const auto* self = static_cast<const Note4CliRpc*>(arg);
+    constexpr TickType_t kIdleTimeoutTicks = pdMS_TO_TICKS(10000);
+    while (true) {
+        (void)xSemaphoreTake(self->exec_req_sem_, kIdleTimeoutTicks);
+        void (*fn)(void*) = nullptr;
+        void* ctx = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(self->exec_state_mutex_);
+            if (self->exec_stop_ || !self->exec_has_work_) {
+                // Idle timeout or shutdown: exit and release 7KB internal SRAM.
+                self->exec_task_ = nullptr;
+                self->exec_running_.store(false, std::memory_order_release);
+                break;
+            }
+            fn = self->exec_fn_;
+            ctx = self->exec_ctx_;
+            self->exec_fn_ = nullptr;
+            self->exec_ctx_ = nullptr;
+            self->exec_has_work_ = false;
+        }
+        if (fn != nullptr) {
+            fn(ctx);
+        }
+        xSemaphoreGive(self->exec_done_sem_);
+    }
+    vTaskDelete(nullptr);
+}
+
+void Note4CliRpc::RunOnInternalStackRaw(void (*fn)(void*), void* ctx) const {
+    // Fast path: already running on an internal DRAM stack (flash-safe).
+    int stack_probe = 0;
+    if (esp_ptr_in_dram(&stack_probe)) {
+        fn(ctx);
+        return;
+    }
+
+    std::lock_guard<std::mutex> call_lock(exec_call_mutex_);
+    bool spawned_ok = true;
+    {
+        std::lock_guard<std::mutex> state_lock(exec_state_mutex_);
+        if (exec_req_sem_ == nullptr) {
+            exec_req_sem_ = xSemaphoreCreateBinary();
+        }
+        if (exec_done_sem_ == nullptr) {
+            exec_done_sem_ = xSemaphoreCreateBinary();
+        }
+        if (exec_req_sem_ == nullptr || exec_done_sem_ == nullptr) {
+            spawned_ok = false;
+        } else {
+            exec_fn_ = fn;
+            exec_ctx_ = ctx;
+            exec_has_work_ = true;
+            if (exec_task_ == nullptr) {
+                exec_stop_ = false;
+                exec_running_.store(true, std::memory_order_release);
+                // On-demand internal-SRAM worker for flash/NVS/SPIFFS/TLS RPCs.
+                // Auto-exits after 10s idle so steady-state internal SRAM cost is 0.
+                if (xTaskCreate(ExecTaskEntry, "note4_rpc", 11264,
+                                const_cast<Note4CliRpc*>(this), 4,
+                                &exec_task_) != pdPASS) {
+                    exec_task_ = nullptr;
+                    exec_running_.store(false, std::memory_order_release);
+                    exec_fn_ = nullptr;
+                    exec_ctx_ = nullptr;
+                    exec_has_work_ = false;
+                    spawned_ok = false;
+                }
+            }
+            if (spawned_ok) {
+                xSemaphoreGive(exec_req_sem_);
+            }
+        }
+    }
+    if (!spawned_ok) {
+        ESP_LOGE(kTag, "failed to create internal-SRAM RPC worker");
+        fn(ctx);
+        return;
+    }
+    xSemaphoreTake(exec_done_sem_, portMAX_DELAY);
+}
+
 std::string Note4CliRpc::HandleRpcEnvelope(const std::string& req_json,
                                            Note4CliTransportKind transport) {
     cJSON* root = cJSON_Parse(req_json.c_str());
@@ -308,6 +416,24 @@ bool Note4CliRpc::ImportDesktopBinary(size_t slot_1based,
                                       cJSON** out_result,
                                       std::string* out_err_code,
                                       std::string* out_err_msg) {
+    bool ok = false;
+    RunOnInternalStack([&]() {
+        ok = ImportDesktopBinaryImpl(slot_1based, mode, data, len, has_crc32,
+                                     expected_crc32, out_result, out_err_code,
+                                     out_err_msg);
+    });
+    return ok;
+}
+
+bool Note4CliRpc::ImportDesktopBinaryImpl(size_t slot_1based,
+                                          const std::string& mode,
+                                          const uint8_t* data,
+                                          size_t len,
+                                          bool has_crc32,
+                                          uint32_t expected_crc32,
+                                          cJSON** out_result,
+                                          std::string* out_err_code,
+                                          std::string* out_err_msg) {
     if (!ValidateDesktopPlan(slot_1based, mode, out_err_code, out_err_msg)) {
         return false;
     }
@@ -372,6 +498,18 @@ bool Note4CliRpc::ResolveBackupTarget(const std::string& scope,
                                       Note4CliBackupTarget* out_target,
                                       std::string* out_err_code,
                                       std::string* out_err_msg) const {
+    bool ok = false;
+    RunOnInternalStack([&]() {
+        ok = ResolveBackupTargetImpl(scope, out_target, out_err_code,
+                                     out_err_msg);
+    });
+    return ok;
+}
+
+bool Note4CliRpc::ResolveBackupTargetImpl(const std::string& scope,
+                                          Note4CliBackupTarget* out_target,
+                                          std::string* out_err_code,
+                                          std::string* out_err_msg) const {
     if (out_target == nullptr) {
         *out_err_code = "INVALID_ARG";
         *out_err_msg = "null target";
@@ -430,6 +568,17 @@ esp_err_t Note4CliRpc::ReadBackupSlice(const Note4CliBackupTarget& target,
                                        uint64_t offset,
                                        size_t len,
                                        uint8_t* dst) const {
+    esp_err_t err = ESP_FAIL;
+    RunOnInternalStack([&]() {
+        err = ReadBackupSliceImpl(target, offset, len, dst);
+    });
+    return err;
+}
+
+esp_err_t Note4CliRpc::ReadBackupSliceImpl(const Note4CliBackupTarget& target,
+                                           uint64_t offset,
+                                           size_t len,
+                                           uint8_t* dst) const {
     if (dst == nullptr || len == 0 || offset >= target.total_bytes ||
         len > target.total_bytes - offset) {
         return ESP_ERR_INVALID_ARG;
@@ -446,6 +595,15 @@ esp_err_t Note4CliRpc::ReadBackupSlice(const Note4CliBackupTarget& target,
 
 esp_err_t Note4CliRpc::ComputeBackupSha256(const Note4CliBackupTarget& target,
                                            std::string* out_hex) const {
+    esp_err_t err = ESP_FAIL;
+    RunOnInternalStack([&]() {
+        err = ComputeBackupSha256Impl(target, out_hex);
+    });
+    return err;
+}
+
+esp_err_t Note4CliRpc::ComputeBackupSha256Impl(const Note4CliBackupTarget& target,
+                                               std::string* out_hex) const {
     if (out_hex == nullptr) {
         return ESP_ERR_INVALID_ARG;
     }
@@ -547,8 +705,8 @@ cJSON* Note4CliRpc::BuildDeviceInfoJson() const {
     esp_flash_get_size(nullptr, &flash_bytes);
     const uint32_t flash_mb = flash_bytes / (1024U * 1024U);
     const size_t psram_total_bytes = heap_caps_get_total_size(MALLOC_CAP_SPIRAM);
-    const uint32_t psram_mb =
-        static_cast<uint32_t>(psram_total_bytes / (1024U * 1024U));
+    const uint32_t psram_mb = static_cast<uint32_t>(
+        (psram_total_bytes + 512U * 1024U) / (1024U * 1024U));
 
     cJSON* hw = cJSON_AddObjectToObject(root, "hardware");
     cJSON_AddStringToObject(hw, "board", "Zectrix NOTE4");
@@ -758,6 +916,35 @@ bool Note4CliRpc::DispatchMethod(const std::string& method,
                                  cJSON** out_result,
                                  std::string* out_err_code,
                                  std::string* out_err_msg) {
+    // Pure in-RAM RPC methods never touch SPI flash/NVS/SPIFFS write paths
+    // and can run directly on the caller's PSRAM stack with zero internal SRAM cost.
+    const bool ram_only =
+        (method == "session.set" || method == "system.info" ||
+         method == "desktop.list" || method == "desktop.push_data" ||
+         method == "desktop.upload.begin" || method == "desktop.upload.chunk" ||
+         method == "stream.push" || method == "stream.clear" ||
+         method == "logs.subscribe" || method == "power.reboot" ||
+         method == "power.shutdown" || method == "wifi.config.get" ||
+         method == "location.get" || method == "weather.config.get");
+    if (ram_only) {
+        return DispatchMethodImpl(method, params, transport, out_result,
+                                  out_err_code, out_err_msg);
+    }
+
+    bool ok = false;
+    RunOnInternalStack([&]() {
+        ok = DispatchMethodImpl(method, params, transport, out_result,
+                                out_err_code, out_err_msg);
+    });
+    return ok;
+}
+
+bool Note4CliRpc::DispatchMethodImpl(const std::string& method,
+                                     const cJSON* params,
+                                     Note4CliTransportKind transport,
+                                     cJSON** out_result,
+                                     std::string* out_err_code,
+                                     std::string* out_err_msg) {
     *out_result = nullptr;
     out_err_code->clear();
     out_err_msg->clear();

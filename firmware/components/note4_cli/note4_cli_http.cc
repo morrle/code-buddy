@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "cJSON.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -138,7 +139,8 @@ esp_err_t Note4CliHttp::Start(uint16_t port) {
 
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.server_port = port;
-    cfg.stack_size = 10240;
+    cfg.stack_size = 8192;
+    cfg.task_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
     cfg.max_uri_handlers = 24;
     cfg.max_open_sockets = 5;
     cfg.lru_purge_enable = true;

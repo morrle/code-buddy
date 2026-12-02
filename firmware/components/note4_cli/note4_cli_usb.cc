@@ -6,7 +6,9 @@
 #include "driver/gpio.h"
 #include "driver/usb_serial_jtag.h"
 #include "driver/usb_serial_jtag_vfs.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "freertos/idf_additions.h"
 #include "note4_cli_log_hub.h"
 #include "note4_cli_rpc.h"
 #include "zectrix_board_config.h"
@@ -32,8 +34,8 @@ esp_err_t Note4CliUsb::Start() {
 
     if (!usb_serial_jtag_is_driver_installed()) {
         usb_serial_jtag_driver_config_t cfg = {
-            .tx_buffer_size = 4096,
-            .rx_buffer_size = 4096,
+            .tx_buffer_size = 512,
+            .rx_buffer_size = 1024,
         };
         const esp_err_t err = usb_serial_jtag_driver_install(&cfg);
         if (err != ESP_OK) {
@@ -52,8 +54,9 @@ esp_err_t Note4CliUsb::Start() {
                            &pm_no_ls_lock_);
     }
 #endif
-    if (xTaskCreate(RxTaskEntry, "note4_cli_usb", 10240, this, 4, &task_) !=
-        pdPASS) {
+    if (xTaskCreateWithCaps(RxTaskEntry, "note4_cli_usb", 8192, this, 4,
+                            &task_,
+                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
         running_.store(false, std::memory_order_release);
         task_running_.store(false, std::memory_order_release);
         return ESP_ERR_NO_MEM;
@@ -90,6 +93,10 @@ void Note4CliUsb::Stop() {
          ++i) {
         vTaskDelay(pdMS_TO_TICKS(20));
     }
+    if (!task_running_.load(std::memory_order_acquire) && task_ != nullptr) {
+        vTaskDeleteWithCaps(task_);
+        task_ = nullptr;
+    }
     UpdateLightSleepLock(false);
 #if CONFIG_PM_ENABLE
     if (pm_no_ls_lock_ != nullptr) {
@@ -103,9 +110,8 @@ void Note4CliUsb::RxTaskEntry(void* arg) {
     auto* self = static_cast<Note4CliUsb*>(arg);
     self->RxLoop();
     self->UpdateLightSleepLock(false);
-    self->task_ = nullptr;
     self->task_running_.store(false, std::memory_order_release);
-    vTaskDelete(nullptr);
+    vTaskSuspend(nullptr);
 }
 
 void Note4CliUsb::RxLoop() {

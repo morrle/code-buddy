@@ -84,6 +84,7 @@ private:
     std::atomic<bool> connected_{false};
     std::atomic<bool> running_{false};
     std::atomic<bool> worker_running_{false};
+    std::atomic<bool> host_running_{false};
     std::atomic<uint16_t> conn_handle_{0xFFFF};
     std::atomic<uint16_t> mtu_{23};
     std::atomic<bool> rpc_tx_subscribed_{false};
@@ -110,6 +111,7 @@ private:
     std::deque<PendingRpc> rpc_queue_;
     SemaphoreHandle_t worker_sem_ = nullptr;
     TaskHandle_t worker_task_ = nullptr;
+    TaskHandle_t host_task_ = nullptr;
 };
 
 #endif  // NOTE4_CLI_BLE_H_

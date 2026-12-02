@@ -5,6 +5,7 @@
 #include <ctime>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
 #include <utility>
 
@@ -53,13 +54,23 @@ constexpr int kLowBatteryConfirmSamples = 3;
 constexpr int64_t kWifiReconnectBackoffSec[] = {10, 30, 60, 120, 300};
 
 Note4TextStream& GlobalTextStream() {
-    static Note4TextStream stream;
-    return stream;
+    static Note4TextStream* stream = []() {
+        void* mem = heap_caps_malloc_prefer(
+            sizeof(Note4TextStream), 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT,
+            MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        return new (mem) Note4TextStream();
+    }();
+    return *stream;
 }
 
 Note4PluginManager& GlobalPluginManager() {
-    static Note4PluginManager mgr("/storage");
-    return mgr;
+    static Note4PluginManager* mgr = []() {
+        void* mem = heap_caps_malloc_prefer(
+            sizeof(Note4PluginManager), 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT,
+            MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        return new (mem) Note4PluginManager("/storage");
+    }();
+    return *mgr;
 }
 
 const char* WmoShortLabelZh(int code) {
@@ -187,6 +198,10 @@ public:
             page_manager_.SetActiveIndex(start_page);
             EnsureActivePageVisible();
         }
+
+        // Prime static flash/image disk info on app_main's internal stack so
+        // PSRAM-stacked CLI tasks can read system.info without flash reads.
+        SampleMetricsThreadSafe();
 
         // 4. Start code-buddy CLI server (USB @CB1:, Wi-Fi HTTP/WS + mDNS, BLE GATT).
         StartCliServer();
@@ -1214,7 +1229,8 @@ private:
         info.flash_mb = flash_bytes / (1024 * 1024);
 
         const size_t psram_bytes = heap_caps_get_total_size(MALLOC_CAP_SPIRAM);
-        info.psram_mb = static_cast<uint32_t>(psram_bytes / (1024 * 1024));
+        info.psram_mb = static_cast<uint32_t>(
+            (psram_bytes + 512U * 1024U) / (1024U * 1024U));
         return info;
     }
 
@@ -1368,6 +1384,9 @@ extern "C" void app_main(void) {
     cJSON_Hooks json_hooks = {&PsramJsonMalloc, &PsramJsonFree};
     cJSON_InitHooks(&json_hooks);
 
-    static Note4App app;
-    app.Run();
+    void* app_mem = heap_caps_malloc_prefer(
+        sizeof(Note4App), 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT,
+        MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    auto* app = new (app_mem) Note4App();
+    app->Run();
 }

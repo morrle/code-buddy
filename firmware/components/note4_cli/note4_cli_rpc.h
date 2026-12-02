@@ -1,6 +1,7 @@
 #ifndef NOTE4_CLI_RPC_H_
 #define NOTE4_CLI_RPC_H_
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -11,6 +12,9 @@
 #include "cJSON.h"
 #include "esp_err.h"
 #include "esp_partition.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
 #include "note4_cli_server.h"
 
 enum class Note4CliTransportKind : uint8_t {
@@ -35,6 +39,7 @@ struct Note4CliBleStatus {
 class Note4CliRpc {
 public:
     explicit Note4CliRpc(Note4CliHostCallbacks host);
+    ~Note4CliRpc();
 
     void SetBleStatusCallback(std::function<Note4CliBleStatus()> cb) {
         ble_status_cb_ = std::move(cb);
@@ -100,6 +105,40 @@ private:
         std::vector<uint8_t> buffer;
     };
 
+    template <typename Fn>
+    void RunOnInternalStack(Fn&& fn) const {
+        auto thunk = [](void* ctx) { (*static_cast<Fn*>(ctx))(); };
+        RunOnInternalStackRaw(thunk, const_cast<void*>(static_cast<const void*>(&fn)));
+    }
+    void RunOnInternalStackRaw(void (*fn)(void*), void* ctx) const;
+    static void ExecTaskEntry(void* arg);
+
+    bool DispatchMethodImpl(const std::string& method,
+                            const cJSON* params,
+                            Note4CliTransportKind transport,
+                            cJSON** out_result,
+                            std::string* out_err_code,
+                            std::string* out_err_msg);
+    bool ImportDesktopBinaryImpl(size_t slot_1based,
+                                 const std::string& mode,
+                                 const uint8_t* data,
+                                 size_t len,
+                                 bool has_crc32,
+                                 uint32_t expected_crc32,
+                                 cJSON** out_result,
+                                 std::string* out_err_code,
+                                 std::string* out_err_msg);
+    bool ResolveBackupTargetImpl(const std::string& scope,
+                                 Note4CliBackupTarget* out_target,
+                                 std::string* out_err_code,
+                                 std::string* out_err_msg) const;
+    esp_err_t ReadBackupSliceImpl(const Note4CliBackupTarget& target,
+                                  uint64_t offset,
+                                  size_t len,
+                                  uint8_t* dst) const;
+    esp_err_t ComputeBackupSha256Impl(const Note4CliBackupTarget& target,
+                                      std::string* out_hex) const;
+
     bool ValidateDesktopPlan(size_t slot_1based,
                              const std::string& mode,
                              std::string* out_err_code,
@@ -114,6 +153,17 @@ private:
     Note4CliHostCallbacks host_;
     std::function<Note4CliBleStatus()> ble_status_cb_;
     std::function<void(bool enabled, size_t tail)> log_subscribe_cb_;
+
+    mutable std::mutex exec_call_mutex_;
+    mutable std::mutex exec_state_mutex_;
+    mutable TaskHandle_t exec_task_ = nullptr;
+    mutable SemaphoreHandle_t exec_req_sem_ = nullptr;
+    mutable SemaphoreHandle_t exec_done_sem_ = nullptr;
+    mutable std::atomic<bool> exec_running_{false};
+    mutable bool exec_stop_ = false;
+    mutable bool exec_has_work_ = false;
+    mutable void (*exec_fn_)(void*) = nullptr;
+    mutable void* exec_ctx_ = nullptr;
 
     mutable std::mutex upload_mutex_;
     uint32_t next_transfer_seq_ = 1;

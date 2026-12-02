@@ -634,8 +634,9 @@ extern "C" esp_err_t zectrix_epd_new(const zectrix_epd_config_t* config,
     }
     epd->dma_buffer = static_cast<uint8_t*>(heap_caps_malloc(
         kMaxTransferSize, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
-    epd->batch_buffer = static_cast<uint8_t*>(
-        heap_caps_malloc(kMaxTransferSize, MALLOC_CAP_8BIT));
+    epd->batch_buffer = static_cast<uint8_t*>(heap_caps_malloc_prefer(
+        kMaxTransferSize, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT,
+        MALLOC_CAP_8BIT));
     if (epd->mutex == nullptr || epd->shadow == nullptr ||
         epd->dma_buffer == nullptr || epd->batch_buffer == nullptr) {
         if (epd->mutex != nullptr) vSemaphoreDelete(epd->mutex);

@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <cstring>
 
+#include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "freertos/idf_additions.h"
 #include "host/ble_att.h"
 #include "host/ble_gap.h"
 #include "host/ble_hs.h"
@@ -190,8 +192,9 @@ esp_err_t Note4CliBle::Start(const std::string& device_name) {
 
     running_.store(true, std::memory_order_release);
     worker_running_.store(true, std::memory_order_release);
-    if (xTaskCreate(WorkerTaskEntry, "note4_cli_ble", 10240, this, 4,
-                    &worker_task_) != pdPASS) {
+    if (xTaskCreateWithCaps(WorkerTaskEntry, "note4_cli_ble", 8192, this, 4,
+                            &worker_task_,
+                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
         cleanup_start_fail();
         return ESP_ERR_NO_MEM;
     }
@@ -207,7 +210,18 @@ esp_err_t Note4CliBle::Start(const std::string& device_name) {
     }
 
     enabled_.store(true, std::memory_order_release);
-    nimble_port_freertos_init(&Note4CliBle::NimbleHostTask);
+    host_running_.store(true, std::memory_order_release);
+    if (xTaskCreatePinnedToCoreWithCaps(
+            &Note4CliBle::NimbleHostTask, "nimble_host",
+            CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE, this,
+            configMAX_PRIORITIES - 4, &host_task_,
+            CONFIG_BT_NIMBLE_PINNED_TO_CORE,
+            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        host_running_.store(false, std::memory_order_release);
+        host_task_ = nullptr;
+        // Fallback to default NimBLE host task in internal SRAM.
+        nimble_port_freertos_init(&Note4CliBle::NimbleHostTask);
+    }
     ESP_LOGI(kTag, "BLE GATT server starting (%s)", device_name_.c_str());
     return ESP_OK;
 }
@@ -232,12 +246,27 @@ void Note4CliBle::Stop() {
          ++i) {
         vTaskDelay(pdMS_TO_TICKS(20));
     }
-    if (!worker_running_.load(std::memory_order_acquire) &&
-        worker_sem_ != nullptr) {
-        vSemaphoreDelete(worker_sem_);
-        worker_sem_ = nullptr;
+    if (!worker_running_.load(std::memory_order_acquire)) {
+        if (worker_task_ != nullptr) {
+            vTaskDeleteWithCaps(worker_task_);
+            worker_task_ = nullptr;
+        }
+        if (worker_sem_ != nullptr) {
+            vSemaphoreDelete(worker_sem_);
+            worker_sem_ = nullptr;
+        }
     }
     nimble_port_stop();
+    if (host_task_ != nullptr) {
+        for (int i = 0; i < 100 && host_running_.load(std::memory_order_acquire);
+             ++i) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+        if (!host_running_.load(std::memory_order_acquire)) {
+            vTaskDeleteWithCaps(host_task_);
+            host_task_ = nullptr;
+        }
+    }
     nimble_port_deinit();
     NotifyState(BleIconState::kOff);
     if (g_ble_instance == this) {
@@ -273,9 +302,14 @@ void Note4CliBle::SetLogSubscription(bool enabled, size_t tail_lines) {
 }
 
 void Note4CliBle::NimbleHostTask(void* param) {
-    (void)param;
+    auto* self = static_cast<Note4CliBle*>(param);
     nimble_port_run();
-    nimble_port_freertos_deinit();
+    if (self != nullptr && self->host_task_ != nullptr) {
+        self->host_running_.store(false, std::memory_order_release);
+        vTaskSuspend(nullptr);
+    } else {
+        nimble_port_freertos_deinit();
+    }
 }
 
 void Note4CliBle::OnReset(int reason) {
@@ -511,9 +545,8 @@ int Note4CliBle::GattAccessCb(uint16_t conn_handle,
 void Note4CliBle::WorkerTaskEntry(void* arg) {
     auto* self = static_cast<Note4CliBle*>(arg);
     self->WorkerLoop();
-    self->worker_task_ = nullptr;
     self->worker_running_.store(false, std::memory_order_release);
-    vTaskDelete(nullptr);
+    vTaskSuspend(nullptr);
 }
 
 void Note4CliBle::WorkerLoop() {
