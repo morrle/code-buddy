@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > **Single Source of Truth**: The project version is maintained in the root [`VERSION`](./VERSION) file and automatically injected into both the ESP-IDF firmware and the Rust CLI at build time. Use `python3 scripts/release.py` to bump versions and create annotated release tags with changelog notes.
 
+## [0.5.6] - 2026-12-03
+
+### Added
+- **Desktop 2 Support for DeepSeek Desktop (`dsh`) & Claude Desktop / Code**: Extended `code-buddy agent init` (`--dsh` / `--deepseek` / `--claude` / `--claude-desktop`, included in `--all` / `--status` / `--remove`) and the local Hub (`/hook/dsh`, `/hook/claude`) to aggregate tasks from all 5 agents (**Codex**, **Antigravity**, **ZCode**, **Claude Desktop / Code**, and **DeepSeek Desktop `dsh`**):
+  - **Claude Desktop / Code**: Non-destructively merges hooks into `~/.claude/settings.json` (with `.code-buddy.bak` backup), covering tool use, `AskUserQuestion`, `PermissionRequest`, `Notification` (`permission_prompt` / `elicitation_dialog`), `Stop`, and `StopFailure`, while filtering subagent events carrying `agent_id` without polluting the main session.
+  - **DeepSeek Desktop (`dsh`)**: Generates a zero-dependency read-only Cordis observer plugin (`~/.dsh/plugins/code-buddy-agent-monitor.mjs`) registered via a marked block in `~/.dsh/cordis.patch.yml` (honoring `DSH_HOME`), forwarding `session/event` milestones (`user/message`, `session/title`, `turn/start`, `tool/call`, `approval/asked`, `approval/decided`, `tool/result`, `turn/end`) while filtering delegated subagents (`delegationDepth > 0`).
+  - **Desktop 2 Plugin `v1.2.0` & Firmware Runtime**: Added crisp 24×24 1bpp `claude.png` (8-ray starburst) and `dsh.png` (whale silhouette) icons, updated the 5-icon empty/offline layout, updated embedded `default_desktop2_n4p.h` for automatic upgrade on firmware flash, added `Claude` / `DSH` counts in `Note4DesktopPlugin::RebuildAgentSummaryVarsLocked()`, and synced `prototype/desktop2_agent.html` and documentation.
+
+### Changed
+- **Once-Per-Day Online Quote Caching**: Optimized the Desktop 1 daily quote (`online_quote`) data source in firmware (`note4_quote_client` & `Note4DesktopPlugin::Sync`) to reuse RAM + NVS cache (`quote_v2`) across periodic weather syncs, weather/location CLI refreshes, retries, and same-day reboots, performing at most one network request per local calendar day (`CST-8`) with a 24h monotonic fallback when the system clock is not yet synced.
+
 ## [0.5.5] - 2026-12-02
 
 ### Added
@@ -85,6 +96,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Cross-platform **Rust Companion CLI** (`cli/`) supporting Bluetooth BLE, Wi-Fi (mDNS + HTTP/WebSocket), and USB-Serial/JTAG for device discovery, `.n4p` plugin management, live `logs -f`, log/HTTP/WS streaming, Wi-Fi/location setup, hardware diagnostics, and firmware backup.
 - GitHub Actions CI/CD workflow (`.github/workflows/build.yml`) outputting merged ESP32-S3 firmware images, macOS/Windows CLI binaries, SHA-256 checksums, and GitHub Releases on `v*` tags.
 
+[0.5.6]: https://github.com/morrle/code-buddy/compare/v0.5.5...v0.5.6
 [0.5.5]: https://github.com/morrle/code-buddy/compare/v0.5.4...v0.5.5
 [0.5.4]: https://github.com/morrle/code-buddy/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/morrle/code-buddy/compare/v0.5.2...v0.5.3

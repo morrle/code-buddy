@@ -8,6 +8,17 @@
 
 > **版本号唯一数据源**：全项目版本号统一维护在根目录 [`VERSION`](./VERSION)，编译时自动注入 ESP-IDF 固件与 Rust CLI。发版时请使用 `python3 scripts/release.py` 一键更新版本号、生成变更日志章节并创建带更新说明的 Git Tag。
 
+## [0.5.6] - 2026-12-03
+
+### 新增
+- **桌面 2 新增 DeepSeek Desktop（`dsh`）与 Claude Desktop / Code 任务聚合支持**：扩展 `code-buddy agent init`（新增 `--dsh` / `--deepseek` / `--claude` / `--claude-desktop`，同步纳入 `--all` / `--status` / `--remove`）与本地聚合服务（`/hook/dsh`、`/hook/claude`），同时支持 **Codex**、**Antigravity**、**ZCode**、**Claude Desktop / Code** 与 **DeepSeek Desktop（`dsh`）** 共 5 款 Agent 并发监控：
+  - **Claude Desktop / Code**：无损写入 `~/.claude/settings.json`（自动备份 `.code-buddy.bak`），覆盖工具执行、`AskUserQuestion`、`PermissionRequest`、`Notification`（`permission_prompt` / `elicitation_dialog` 兜底）、`Stop` 与 `StopFailure`，并自动忽略带 `agent_id` 的子 Agent 回调且不污染主会话。
+  - **DeepSeek Desktop（`dsh`）**：自动生成零依赖只读 Cordis 观测插件 `~/.dsh/plugins/code-buddy-agent-monitor.mjs` 并以标记块无损注入 `~/.dsh/cordis.patch.yml`（支持 `DSH_HOME`），监听 `session/event`（`user/message`、`session/title`、`turn/start`、`tool/call`、`approval/asked`、`approval/decided`、`tool/result`、`turn/end`）并自动过滤 `delegationDepth > 0` 的子 Agent 会话。
+  - **桌面 2 插件 `v1.2.0` 与固件运行时**：新增 24×24 1bpp 图标 `claude.png`（八芒星）与 `dsh.png`（鲸鱼轮廓），更新空态/离线态 5 图标居中布局并重打包更新工厂内嵌头文件 `default_desktop2_n4p.h`（刷入新版固件自动升级）；固件 `RebuildAgentSummaryVarsLocked()` 同步支持 `Claude` / `DSH` 计数，并更新 `prototype/desktop2_agent.html` 与双语文档。
+
+### 变更
+- **每日谨言按日缓存优化**：优化固件端 `online_quote` 联网策略（`note4_quote_client` 与 `Note4DesktopPlugin::Sync`），基于本地自然日（`CST-8`）校验 RAM 与 NVS（`quote_v2`）缓存新鲜度；同一天内的周期天气同步、失败重试、CLI 刷新或重启复用均直接命中缓存跳过网络请求，跨自然日后自动联网刷新一次（系统时钟尚未同步时按 24 小时单调时钟兜底）。
+
 ## [0.5.5] - 2026-12-02
 
 ### 新增
@@ -84,6 +95,7 @@
 - 跨平台 **Rust 配套 CLI**（`cli/`）：支持蓝牙 BLE、Wi-Fi（mDNS + HTTP/WebSocket）与 USB 串口三通道连接，提供设备扫描连接、`.n4p` 插件管理、`logs -f` 实时日志、日志/HTTP/WS 推流、配网/定位、硬件诊断与固件备份功能。
 - 配置 GitHub Actions CI/CD 工作流（`.github/workflows/build.yml`），在推送 `v*` 标签时自动构建合并固件镜像、macOS/Windows CLI 二进制与 SHA-256 校验文件并发布 GitHub Release。
 
+[0.5.6]: https://github.com/morrle/code-buddy/compare/v0.5.5...v0.5.6
 [0.5.5]: https://github.com/morrle/code-buddy/compare/v0.5.4...v0.5.5
 [0.5.4]: https://github.com/morrle/code-buddy/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/morrle/code-buddy/compare/v0.5.2...v0.5.3
