@@ -174,19 +174,23 @@
           }
         ],
         "else_children": [
-          { "op": "icon", "name": "codex", "x": 154, "y": 78 },
-          { "op": "icon", "name": "agy", "x": 188, "y": 78 },
-          { "op": "icon", "name": "zcode", "x": 222, "y": 78 },
+          { "op": "icon", "name": "codex", "x": 120, "y": 78 },
+          { "op": "icon", "name": "agy", "x": 154, "y": 78 },
+          { "op": "icon", "name": "zcode", "x": 188, "y": 78 },
+          { "op": "icon", "name": "claude", "x": 222, "y": 78 },
+          { "op": "icon", "name": "dsh", "x": 256, "y": 78 },
           { "op": "text", "x": 200, "y": 116, "text": "当前无活跃 Agent 任务", "font": "zh14", "align": "center" },
-          { "op": "text", "x": 200, "y": 140, "text": "已接入 Codex · Antigravity · ZCode", "font": "zh12", "align": "center" },
+          { "op": "text", "x": 200, "y": 140, "text": "已接入 Codex · AGY · ZCode · Claude · DSH", "font": "zh12", "align": "center" },
           { "op": "text", "x": 200, "y": 160, "text": "任务启动、待确认或待审批时将即时刷新", "font": "zh12", "align": "center" }
         ]
       }
     ],
     "else_children": [
-      { "op": "icon", "name": "codex", "x": 154, "y": 68 },
-      { "op": "icon", "name": "agy", "x": 188, "y": 68 },
-      { "op": "icon", "name": "zcode", "x": 222, "y": 68 },
+      { "op": "icon", "name": "codex", "x": 120, "y": 68 },
+      { "op": "icon", "name": "agy", "x": 154, "y": 68 },
+      { "op": "icon", "name": "zcode", "x": 188, "y": 68 },
+      { "op": "icon", "name": "claude", "x": 222, "y": 68 },
+      { "op": "icon", "name": "dsh", "x": 256, "y": 68 },
       { "op": "text", "x": 200, "y": 106, "text": "本地 Agent 聚合服务未开启", "font": "zh14", "align": "center" },
       { "op": "text", "x": 200, "y": 130, "text": "在电脑终端运行以下指令即可实时同步状态", "font": "zh12", "align": "center" },
       { "op": "round_rect", "x": 112, "y": 154, "w": 176, "h": 24, "r": 4 },
@@ -212,7 +216,7 @@
       }
     ],
     "else_children": [
-      { "op": "text", "x": 10, "y": 251, "text": "支持: Codex / AGY / ZCode", "font": "zh12" },
+      { "op": "text", "x": 10, "y": 251, "text": "支持: Codex/AGY/ZCode/Claude/DSH", "font": "zh12", "max_w": 310, "truncate": true },
       { "op": "text", "x": 390, "y": 251, "text": "离线待命", "font": "zh12", "align": "right" }
     ]
   }

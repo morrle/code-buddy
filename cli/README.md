@@ -35,7 +35,7 @@
   - **WebSocket 流**：连接 `ws://` / `wss://` 实时转发文本帧（支持初始订阅消息、断线重连与 `--json-path`）
   - 自动清理 ANSI 颜色转义序列并校验可打印 UTF-8，确保墨水屏清晰显示
 - **多 Agent 任务看板接入与推送（`agent`）**
-  - `code-buddy agent init` 一键无损初始化、检查或卸载 **Codex (Desktop / CLI)**、**ZCode CLI** 与 **Antigravity (AGY)** 的 Hooks 配置（自动备份原配置为 `.code-buddy.bak`）
+  - `code-buddy agent init` 一键无损初始化、检查或卸载 **Codex (Desktop / CLI)**、**ZCode CLI**、**Antigravity (AGY)**、**Claude Desktop / Code** 与 **DeepSeek Desktop (`dsh`)** 的 Hooks / 观测插件配置（自动备份原配置为 `.code-buddy.bak`）
   - `code-buddy agent serve`（别名 `agent hub`）按需启动本机轻量 HTTP/WebSocket 状态聚合服务，通过 **Wi-Fi / BLE / USB** 实时推送多 Agent 任务状态（待审批 / 待确认 / 异常中断 / 执行中 / 已完成）到设备桌面 2
 - **帮助与版本**
   - `code-buddy --help` / `code-buddy help <子命令>`、`code-buddy version` / `code-buddy --version`
@@ -187,14 +187,14 @@ code-buddy stream clear
 
 ### 8. 多 Agent 任务看板（桌面 2：`agent`）
 
-将本机运行的 **Codex (Desktop / CLI)**、**ZCode CLI** 与 **Antigravity (AGY)** 的任务状态实时聚合推送到 Note 4 桌面 2（支持 **Wi-Fi / BLE / USB** 全部通道；BLE 下依托持久会话代理，运行 `agent serve` 期间仍可并发执行 `status`、`logs` 等命令）：
+将本机运行的 **Codex (Desktop / CLI)**、**ZCode CLI**、**Antigravity (AGY)**、**Claude Desktop / Code** 与 **DeepSeek Desktop (`dsh`)** 的任务状态实时聚合推送到 Note 4 桌面 2（支持 **Wi-Fi / BLE / USB** 全部通道；BLE 下依托持久会话代理，运行 `agent serve` 期间仍可并发执行 `status`、`logs` 等命令）：
 
 ```bash
-# 1. 一键初始化全部支持的 Agent Hooks（无损合并并自动生成 .code-buddy.bak 备份）
+# 1. 一键初始化全部支持的 Agent Hooks / 插件（无损合并并自动生成 .code-buddy.bak 备份）
 code-buddy agent init --all
 
-# 也可按需单独初始化、查看状态或卸载
-code-buddy agent init --codex --agy
+# 也可按需单独初始化（支持 --codex / --zcode / --agy / --claude / --dsh）、查看状态或卸载
+code-buddy agent init --claude --dsh
 code-buddy agent init --status
 code-buddy agent init --remove --all
 

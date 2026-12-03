@@ -64,6 +64,65 @@ def gen_zcode():
     img.save(ASSETS_DIR / "zcode.png")
 
 
+def gen_claude():
+    """24x24 outlined rounded badge with Claude's signature 8-ray starburst."""
+    img, d = make_canvas(24, 24, WHITE)
+    d.rounded_rectangle([1, 1, 22, 22], radius=5, fill=WHITE, outline=BLACK, width=2)
+    # Crisp 8-ray starburst (14x14) centered with clean 2px breathing margin inside border
+    rays = [
+        "......##......",
+        "......##......",
+        ".##...##...##.",
+        "..##..##..##..",
+        "...########...",
+        "....######....",
+        "##############",
+        "##############",
+        "....######....",
+        "...########...",
+        "..##..##..##..",
+        ".##...##...##.",
+        "......##......",
+        "......##......",
+    ]
+    px = img.load()
+    ox, oy = 5, 5
+    for ry, row in enumerate(rays):
+        for rx, ch in enumerate(row):
+            if ch == "#":
+                px[ox + rx, oy + ry] = BLACK
+    img.save(ASSETS_DIR / "claude.png")
+
+
+def gen_dsh():
+    """24x24 solid rounded badge with DeepSeek whale silhouette."""
+    img, d = make_canvas(24, 24, WHITE)
+    d.rounded_rectangle([1, 1, 22, 22], radius=5, fill=BLACK)
+    # Crisp white DeepSeek whale silhouette (16x13) centered inside 24x24 badge
+    whale = [
+        "....######......",
+        "..##########....",
+        ".###########..##",
+        ".##########..###",
+        ".##.#######.###.",
+        ".##########.##..",
+        ".#############..",
+        ".############...",
+        "..##########....",
+        "...#########....",
+        "....#######.....",
+        ".....###..##....",
+        "......#.........",
+    ]
+    px = img.load()
+    ox, oy = 4, 6
+    for ry, row in enumerate(whale):
+        for rx, ch in enumerate(row):
+            if ch == "#":
+                px[ox + rx, oy + ry] = WHITE
+    img.save(ASSETS_DIR / "dsh.png")
+
+
 def gen_generic():
     """24x24 fallback generic agent badge."""
     img, d = make_canvas(24, 24, WHITE)
@@ -199,6 +258,8 @@ def main():
     gen_codex()
     gen_agy()
     gen_zcode()
+    gen_claude()
+    gen_dsh()
     gen_generic()
     gen_hub_dots()
     gen_err_bar()

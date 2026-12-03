@@ -21,6 +21,7 @@ constexpr char kCacheKey[] = "quote_v2";
 constexpr uint32_t kCacheMagic = 0x4E345154U;  // "N4QT"
 constexpr uint16_t kCacheVersion = 1;
 constexpr size_t kMaxHttpBody = 8192;
+constexpr int kMinValidYear = 2024;
 
 struct CachedQuoteBlob {
     uint32_t magic = kCacheMagic;
@@ -180,6 +181,33 @@ esp_err_t LoadCache(Note4QuoteSnapshot* out_quote) {
         return ESP_OK;
     }
     return ESP_ERR_NOT_FOUND;
+}
+
+bool IsSystemTimeValid() {
+    const time_t now = std::time(nullptr);
+    std::tm now_tm = {};
+    localtime_r(&now, &now_tm);
+    return (now_tm.tm_year + 1900) >= kMinValidYear;
+}
+
+bool IsCacheFreshForToday(const Note4QuoteSnapshot& quote) {
+    if (!quote.valid || quote.text[0] == '\0' || quote.updated_epoch <= 0) {
+        return false;
+    }
+    const time_t now = std::time(nullptr);
+    std::tm now_tm = {};
+    localtime_r(&now, &now_tm);
+    if ((now_tm.tm_year + 1900) < kMinValidYear) {
+        return false;
+    }
+    const time_t cached_time = static_cast<time_t>(quote.updated_epoch);
+    std::tm cached_tm = {};
+    localtime_r(&cached_time, &cached_tm);
+    if ((cached_tm.tm_year + 1900) < kMinValidYear) {
+        return false;
+    }
+    return cached_tm.tm_year == now_tm.tm_year &&
+           cached_tm.tm_yday == now_tm.tm_yday;
 }
 
 }  // namespace note4_quote

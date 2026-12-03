@@ -245,6 +245,8 @@ void Note4DesktopPlugin::Reset() {
     push_ttl_sec_ = 90;
     expired_rendered_ = false;
     last_weather_ = {};
+    last_quote_ = {};
+    last_quote_sync_us_ = 0;
 }
 
 esp_err_t Note4DesktopPlugin::LoadFromPackage(const uint8_t* pkg_data,
@@ -500,6 +502,8 @@ void Note4DesktopPlugin::RebuildAgentSummaryVarsLocked() {
     size_t c_codex = 0;
     size_t c_agy = 0;
     size_t c_zcode = 0;
+    size_t c_claude = 0;
+    size_t c_dsh = 0;
 
     for (const auto& item : pushed_items_) {
         auto st_it = item.fields.find("status");
@@ -514,6 +518,8 @@ void Note4DesktopPlugin::RebuildAgentSummaryVarsLocked() {
         if (ag == "codex") ++c_codex;
         else if (ag == "agy") ++c_agy;
         else if (ag == "zcode") ++c_zcode;
+        else if (ag == "claude") ++c_claude;
+        else if (ag == "dsh") ++c_dsh;
     }
 
     if (urgent > 0) {
@@ -553,6 +559,14 @@ void Note4DesktopPlugin::RebuildAgentSummaryVarsLocked() {
         if (c_zcode > 0) {
             if (!fl.empty()) fl += "  ";
             fl += "ZCode " + std::to_string(c_zcode);
+        }
+        if (c_claude > 0) {
+            if (!fl.empty()) fl += "  ";
+            fl += "Claude " + std::to_string(c_claude);
+        }
+        if (c_dsh > 0) {
+            if (!fl.empty()) fl += "  ";
+            fl += "DSH " + std::to_string(c_dsh);
         }
         pushed_vars_["agent.footer_left"] = fl.empty() ? "Agent 活跃中" : fl;
     }
@@ -743,6 +757,7 @@ void Note4DesktopPlugin::RestoreCachedData() {
         } else if (ds.type == "online_quote") {
             Note4QuoteSnapshot q;
             if (note4_quote::LoadCache(&q) == ESP_OK) {
+                last_quote_ = q;
                 ApplyQuoteSnapshotLocked(q);
             }
         }
@@ -857,19 +872,49 @@ esp_err_t Note4DesktopPlugin::Sync(const Note4Config& config, int timeout_ms) {
                 }
             }
         } else if (ds.type == "online_quote") {
-            // Give online_quote its own independent budget so Cloudflare TLS on
-            // ESP32-S3 is never starved by prior weather requests.
-            Note4QuoteSnapshot q;
-            const int quote_budget = std::max(remaining_ms, 6000);
-            if (note4_quote::FetchOnlineQuote(&q, quote_budget) == ESP_OK) {
-                note4_quote::SaveCache(q);
+            // Daily quote only needs to refresh once per local calendar day;
+            // reuse RAM/NVS cache on subsequent weather syncs or same-day reboots.
+            Note4QuoteSnapshot cached = {};
+            int64_t last_sync_us = 0;
+            {
                 std::lock_guard<std::mutex> lock(mutex_);
-                ApplyQuoteSnapshotLocked(q);
+                cached = last_quote_;
+                last_sync_us = last_quote_sync_us_;
+            }
+            if (!cached.valid && note4_quote::LoadCache(&cached) == ESP_OK) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                last_quote_ = cached;
+                ApplyQuoteSnapshotLocked(cached);
+            }
+
+            constexpr int64_t kFallbackQuoteTtlUs = 24LL * 3600LL * 1000000LL;
+            const int64_t now_us = esp_timer_get_time();
+            const bool cache_fresh =
+                note4_quote::IsCacheFreshForToday(cached) ||
+                (!note4_quote::IsSystemTimeValid() && cached.valid &&
+                 last_sync_us > 0 &&
+                 (now_us - last_sync_us) < kFallbackQuoteTtlUs);
+
+            if (cache_fresh) {
+                ESP_LOGI(kTag,
+                         "online_quote cache hit for today (skipping network fetch)");
             } else {
-                // Quote is non-critical decoration; keep cached/default quote
-                // without failing weather sync or re-triggering QWeather retries.
-                ESP_LOGW(kTag,
-                         "online_quote sync failed (keeping cached quote)");
+                // Give online_quote its own independent budget so Cloudflare TLS on
+                // ESP32-S3 is never starved by prior weather requests.
+                Note4QuoteSnapshot q;
+                const int quote_budget = std::max(remaining_ms, 6000);
+                if (note4_quote::FetchOnlineQuote(&q, quote_budget) == ESP_OK) {
+                    note4_quote::SaveCache(q);
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    last_quote_ = q;
+                    last_quote_sync_us_ = esp_timer_get_time();
+                    ApplyQuoteSnapshotLocked(q);
+                } else {
+                    // Quote is non-critical decoration; keep cached/default quote
+                    // without failing weather sync or re-triggering QWeather retries.
+                    ESP_LOGW(kTag,
+                             "online_quote sync failed (keeping cached quote)");
+                }
             }
             err = ESP_OK;
         } else if (ds.type == "http_json") {

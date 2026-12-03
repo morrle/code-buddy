@@ -22,6 +22,10 @@ use crate::ui;
 
 const HOOK_MARKER: &str = "agent emit --agent";
 const AGY_HOOK_KEY: &str = "code-buddy-agent-monitor";
+const DSH_PLUGIN_ID: &str = "code-buddy-agent-monitor";
+const DSH_PLUGIN_FILENAME: &str = "code-buddy-agent-monitor.mjs";
+const DSH_PATCH_START: &str = "# >>> code-buddy-agent-monitor >>>";
+const DSH_PATCH_END: &str = "# <<< code-buddy-agent-monitor <<<";
 const MAX_PUSH_ITEMS: usize = 16; // 4 pages x 4 tasks per page
 const AUTO_PRUNE_DONE_THRESHOLD: usize = 12;
 const IGNORED_SESSION_TTL: Duration = Duration::from_secs(30 * 60);
@@ -38,14 +42,20 @@ pub enum AgentKind {
     Codex,
     Zcode,
     Agy,
+    Claude,
+    Dsh,
 }
 
 impl AgentKind {
+    const ALL: [Self; 5] = [Self::Codex, Self::Zcode, Self::Agy, Self::Claude, Self::Dsh];
+
     fn from_str_loose(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "codex" | "openai-codex" => Some(Self::Codex),
             "zcode" | "z-code" => Some(Self::Zcode),
             "agy" | "antigravity" => Some(Self::Agy),
+            "claude" | "claude-desktop" | "claude-code" => Some(Self::Claude),
+            "dsh" | "deepseek" | "deepseek-desktop" | "deepseek-harness" => Some(Self::Dsh),
             _ => None,
         }
     }
@@ -55,6 +65,8 @@ impl AgentKind {
             Self::Codex => "codex",
             Self::Zcode => "zcode",
             Self::Agy => "agy",
+            Self::Claude => "claude",
+            Self::Dsh => "dsh",
         }
     }
 
@@ -63,6 +75,8 @@ impl AgentKind {
             Self::Codex => "Codex",
             Self::Zcode => "ZCode",
             Self::Agy => "AGY",
+            Self::Claude => "Claude",
+            Self::Dsh => "DSH",
         }
     }
 
@@ -71,6 +85,8 @@ impl AgentKind {
             Self::Codex => "Codex (Desktop / CLI)",
             Self::Zcode => "ZCode CLI",
             Self::Agy => "Antigravity",
+            Self::Claude => "Claude Desktop / Code",
+            Self::Dsh => "DeepSeek Desktop (dsh)",
         }
     }
 }
@@ -145,11 +161,27 @@ fn home_dir() -> Result<PathBuf> {
     dirs::home_dir().ok_or_else(|| CliError::Config("无法定位当前用户主目录 (~)".into()))
 }
 
+fn dsh_home_dir(home: &Path) -> PathBuf {
+    if let Some(custom) = std::env::var_os("DSH_HOME") {
+        let s = custom.to_string_lossy().trim().to_string();
+        if !s.is_empty() {
+            return PathBuf::from(s);
+        }
+    }
+    home.join(".dsh")
+}
+
+fn dsh_plugin_path(dsh_home: &Path) -> PathBuf {
+    dsh_home.join("plugins").join(DSH_PLUGIN_FILENAME)
+}
+
 fn config_path_for(agent: AgentKind, home: &Path) -> PathBuf {
     match agent {
         AgentKind::Codex => home.join(".codex").join("hooks.json"),
         AgentKind::Zcode => home.join(".zcode").join("cli").join("config.json"),
         AgentKind::Agy => home.join(".gemini").join("config").join("hooks.json"),
+        AgentKind::Claude => home.join(".claude").join("settings.json"),
+        AgentKind::Dsh => dsh_home_dir(home).join("cordis.patch.yml"),
     }
 }
 
@@ -531,6 +563,386 @@ pub fn remove_agy_hooks(path: &Path) -> Result<usize> {
     Ok(removed)
 }
 
+pub fn install_claude_hooks(path: &Path, bin: &str, host: &str, port: u16) -> Result<Option<PathBuf>> {
+    let mut root = read_json_object_or_empty(path)?;
+    let hooks_val = root
+        .entry("hooks".to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !hooks_val.is_object() {
+        *hooks_val = Value::Object(Map::new());
+    }
+    let hooks = hooks_val.as_object_mut().unwrap();
+
+    // Standard Claude Code / Claude Desktop hooks in ~/.claude/settings.json.
+    // All commands exit 0 with empty stdout so built-in permission & question UIs work untouched.
+    let events: &[(&str, Option<&str>)] = &[
+        ("SessionStart", None),
+        ("UserPromptSubmit", None),
+        ("PreToolUse", Some(".*")),
+        ("PermissionRequest", Some(".*")),
+        ("Notification", Some("permission_prompt|elicitation_dialog")),
+        ("PostToolUse", Some(".*")),
+        ("PostToolUseFailure", Some(".*")),
+        ("Stop", None),
+        ("StopFailure", None),
+        ("SessionEnd", None),
+    ];
+
+    for (ev, matcher) in events {
+        let cmd = build_emit_command(bin, AgentKind::Claude, ev, host, port, None);
+        upsert_grouped_event(hooks, ev, *matcher, cmd, 5);
+    }
+
+    write_json_with_backup(path, &root)
+}
+
+pub fn remove_claude_hooks(path: &Path) -> Result<usize> {
+    if !path.exists() {
+        return Ok(0);
+    }
+    let mut root = read_json_object_or_empty(path)?;
+    let mut removed = 0usize;
+    if let Some(hooks) = root.get_mut("hooks").and_then(|v| v.as_object_mut()) {
+        let keys: Vec<String> = hooks.keys().cloned().collect();
+        for k in keys {
+            if let Some(arr) = hooks.get_mut(&k).and_then(|v| v.as_array_mut()) {
+                removed += strip_our_hooks_from_grouped_array(arr);
+                if arr.is_empty() {
+                    hooks.remove(&k);
+                }
+            }
+        }
+    }
+    if removed > 0 {
+        write_json_with_backup(path, &root)?;
+    }
+    Ok(removed)
+}
+
+const DSH_MONITOR_PLUGIN_JS: &str = r#"// Auto-generated by code-buddy (`code-buddy agent init --dsh`).
+// Zero-dependency read-only Cordis observer forwarding DeepSeek Harness (dsh)
+// session lifecycle events to the local code-buddy Agent Hub.
+
+export const name = 'code-buddy-agent-monitor';
+
+function resolveCfg(config) {
+  const raw = typeof config?.get === 'function' ? config.get() : config;
+  return {
+    hubHost: (raw && typeof raw.hubHost === 'string' && raw.hubHost.trim()) || '127.0.0.1',
+    hubPort: Number(raw?.hubPort) || 17890,
+  };
+}
+
+function extractText(val) {
+  if (!val) return '';
+  if (typeof val === 'string') return val.trim();
+  if (Array.isArray(val)) {
+    return val
+      .map((part) => {
+        if (typeof part === 'string') return part;
+        if (part && typeof part === 'object') {
+          if (typeof part.text === 'string') return part.text;
+          if (typeof part.content === 'string') return part.content;
+        }
+        return '';
+      })
+      .filter(Boolean)
+      .join(' ')
+      .trim();
+  }
+  if (typeof val === 'object') {
+    for (const k of ['content', 'text', 'prompt', 'message']) {
+      const t = extractText(val[k]);
+      if (t) return t;
+    }
+  }
+  return '';
+}
+
+function parseToolInput(raw) {
+  if (!raw) return undefined;
+  if (typeof raw === 'object') return raw;
+  if (typeof raw === 'string') {
+    const s = raw.trim();
+    if (!s) return undefined;
+    try {
+      const parsed = JSON.parse(s);
+      if (parsed && typeof parsed === 'object') return parsed;
+    } catch {
+      // ignore non-JSON arguments
+    }
+    return { command: s };
+  }
+  return undefined;
+}
+
+function extractError(d) {
+  if (!d) return '';
+  if (typeof d === 'string') return d;
+  if (typeof d.error === 'string' && d.error.trim()) return d.error.trim();
+  if (d.error && typeof d.error === 'object' && typeof d.error.message === 'string') {
+    return d.error.message.trim();
+  }
+  if (typeof d.message === 'string' && d.message.trim()) return d.message.trim();
+  if (d.message && typeof d.message === 'object') {
+    const t = extractText(d.message.content ?? d.message.error);
+    if (t) return t;
+  }
+  return '';
+}
+
+export function apply(ctx, config) {
+  const emit = (hookEvent, payload) => {
+    try {
+      const { hubHost, hubPort } = resolveCfg(config);
+      const url = `http://${hubHost}:${hubPort}/hook/dsh?event=${encodeURIComponent(hookEvent)}`;
+      const opts = {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      };
+      if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+        opts.signal = AbortSignal.timeout(350);
+      }
+      fetch(url, opts).catch(() => {});
+    } catch {
+      // Never throw or stall DeepSeek Desktop if local hub is offline
+    }
+  };
+
+  ctx.on('session/event', (session, event) => {
+    try {
+      if (!event || typeof event.type !== 'string') return;
+      const depth = Number(session?.delegationDepth ?? session?.header?.delegationDepth ?? 0);
+      if (depth > 0) return;
+
+      const sessionId = String(session?.id ?? session?.sessionId ?? '').trim();
+      if (!sessionId) return;
+      const cwd = String(
+        session?.cwd ?? session?.workingDirectory ?? session?.header?.cwd ?? ''
+      ).trim();
+
+      const base = { session_id: sessionId };
+      if (cwd) base.cwd = cwd;
+      const d = event.data && typeof event.data === 'object' ? event.data : {};
+
+      switch (event.type) {
+        case 'user/message': {
+          const prompt = extractText(event.data);
+          if (prompt) emit('UserPromptSubmit', { ...base, prompt });
+          break;
+        }
+        case 'session/title': {
+          const title = typeof event.data === 'string'
+            ? event.data.trim()
+            : String(d.title ?? d.name ?? '').trim();
+          if (title) emit('SessionTitle', { ...base, prompt: title });
+          break;
+        }
+        case 'turn/start': {
+          emit('TurnStart', base);
+          break;
+        }
+        case 'tool/call': {
+          const toolName = String(d.name ?? d.toolName ?? '').trim();
+          const toolInput = parseToolInput(d.arguments ?? d.input ?? d.args);
+          emit('PreToolUse', {
+            ...base,
+            tool_name: toolName || undefined,
+            tool_input: toolInput,
+          });
+          break;
+        }
+        case 'approval/asked': {
+          const toolName = String(d.toolName ?? d.tool ?? d.name ?? '').trim();
+          const reason = String(d.reason ?? d.description ?? d.summary ?? '').trim();
+          const toolInput = parseToolInput(
+            d.input ?? d.arguments ?? d.args ?? (d.command ? { command: d.command } : undefined)
+          );
+          emit('PermissionRequest', {
+            ...base,
+            tool_name: toolName || undefined,
+            tool_input: toolInput,
+            reason: reason || undefined,
+          });
+          break;
+        }
+        case 'approval/decided': {
+          const outcome = String(d.outcome ?? d.decision ?? '').toLowerCase();
+          const toolName = String(d.toolName ?? d.tool ?? d.name ?? '审批操作').trim();
+          if (['rejected', 'denied', 'cancelled', 'canceled', 'unavailable'].includes(outcome)) {
+            emit('PostToolUse', { ...base, tool_name: toolName, error: `审批未通过 (${outcome})` });
+          } else {
+            emit('PostToolUse', { ...base, tool_name: toolName });
+          }
+          break;
+        }
+        case 'tool/result': {
+          const toolName = String(
+            d.name ?? d.toolName ?? d.message?.name ?? d.message?.toolName ?? ''
+          ).trim();
+          const isErr = Boolean(d.isError || d.message?.isError || d.error);
+          const errText = isErr ? extractError(d) || 'tool error' : undefined;
+          emit('PostToolUse', {
+            ...base,
+            tool_name: toolName || undefined,
+            error: errText,
+          });
+          break;
+        }
+        case 'turn/end': {
+          const r = d.reason;
+          const kind = String(
+            typeof r === 'string' ? r : (r?.kind ?? r?.type ?? 'completed')
+          ).toLowerCase();
+          if (['error', 'failed', 'max-tokens', 'max_tokens', 'max-steps', 'max_steps'].includes(kind)) {
+            const msg = extractError(r) || extractError(d) || kind;
+            emit('Stop', { ...base, terminationReason: 'ERROR', error: msg });
+          } else if (['cancelled', 'canceled', 'aborted', 'interrupted', 'user-cancelled', 'user_cancelled'].includes(kind)) {
+            emit('Stop', { ...base, terminationReason: 'USER_CANCELED' });
+          } else {
+            emit('Stop', base);
+          }
+          break;
+        }
+        default:
+          break;
+      }
+    } catch {
+      // Never propagate observer errors into dsh
+    }
+  });
+}
+"#;
+
+fn yaml_double_quote(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+fn build_dsh_patch_block(plugin_path: &Path, host: &str, port: u16) -> String {
+    let plugin_str = yaml_double_quote(&plugin_path.to_string_lossy());
+    let host_str = yaml_double_quote(host);
+    format!(
+        "{DSH_PATCH_START}\n\
+         - insert:\n\
+         \x20\x20\x20\x20- id: {DSH_PLUGIN_ID}\n\
+         \x20\x20\x20\x20\x20\x20name: {plugin_str}\n\
+         \x20\x20\x20\x20\x20\x20config:\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20hubHost: {host_str}\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20hubPort: {port}\n\
+         {DSH_PATCH_END}\n"
+    )
+}
+
+fn strip_dsh_patch_block(raw: &str) -> (String, bool) {
+    let mut out = String::with_capacity(raw.len());
+    let mut inside = false;
+    let mut removed = false;
+    for line in raw.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if trimmed == DSH_PATCH_START {
+            inside = true;
+            removed = true;
+            continue;
+        }
+        if inside {
+            if trimmed == DSH_PATCH_END {
+                inside = false;
+            }
+            continue;
+        }
+        out.push_str(line);
+    }
+    (out, removed)
+}
+
+fn write_text_with_backup(path: &Path, content: &str) -> Result<Option<PathBuf>> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut backup = None;
+    if path.exists() {
+        let mut bak_os = path.as_os_str().to_os_string();
+        bak_os.push(".code-buddy.bak");
+        let bak_path = PathBuf::from(bak_os);
+        if !bak_path.exists() {
+            fs::copy(path, &bak_path)?;
+            backup = Some(bak_path);
+        }
+    }
+    fs::write(path, content)?;
+    Ok(backup)
+}
+
+pub fn install_dsh_hooks(dsh_home: &Path, host: &str, port: u16) -> Result<Option<PathBuf>> {
+    let plugin_path = dsh_plugin_path(dsh_home);
+    if let Some(parent) = plugin_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&plugin_path, DSH_MONITOR_PLUGIN_JS)?;
+
+    let patch_path = dsh_home.join("cordis.patch.yml");
+    let existing = if patch_path.exists() {
+        fs::read_to_string(&patch_path)?
+    } else {
+        String::new()
+    };
+    let (cleaned, _) = strip_dsh_patch_block(&existing);
+
+    // If existing file only contained comments and an empty flow sequence `[]`, drop the `[]` line
+    // so our `- insert:` block forms a valid top-level YAML sequence.
+    let non_comment_lines: Vec<&str> = cleaned
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    let base = if non_comment_lines.len() == 1 && non_comment_lines[0] == "[]" {
+        let mut kept = String::new();
+        for line in cleaned.split_inclusive('\n') {
+            if line.trim() != "[]" {
+                kept.push_str(line);
+            }
+        }
+        kept
+    } else {
+        cleaned
+    };
+
+    let block = build_dsh_patch_block(&plugin_path, host, port);
+    let mut final_content = base.trim_end_matches('\n').to_string();
+    if !final_content.is_empty() {
+        final_content.push('\n');
+    }
+    final_content.push_str(&block);
+
+    write_text_with_backup(&patch_path, &final_content)
+}
+
+pub fn remove_dsh_hooks(dsh_home: &Path) -> Result<usize> {
+    let mut removed = 0usize;
+    let patch_path = dsh_home.join("cordis.patch.yml");
+    if patch_path.exists() {
+        let raw = fs::read_to_string(&patch_path)?;
+        let (cleaned, had_block) = strip_dsh_patch_block(&raw);
+        if had_block {
+            let trimmed = cleaned.trim_end_matches('\n');
+            let next_content = if trimmed.is_empty() {
+                "[]\n".to_string()
+            } else {
+                format!("{trimmed}\n")
+            };
+            write_text_with_backup(&patch_path, &next_content)?;
+            removed += 1;
+        }
+    }
+    let plugin_path = dsh_plugin_path(dsh_home);
+    if plugin_path.exists() {
+        fs::remove_file(&plugin_path)?;
+        removed += 1;
+    }
+    Ok(removed)
+}
+
 fn check_installed(agent: AgentKind, path: &Path) -> bool {
     if !path.exists() {
         return false;
@@ -540,7 +952,14 @@ fn check_installed(agent: AgentKind, path: &Path) -> bool {
     };
     match agent {
         AgentKind::Agy => raw.contains(AGY_HOOK_KEY),
-        AgentKind::Codex | AgentKind::Zcode => raw.contains(HOOK_MARKER),
+        AgentKind::Dsh => {
+            raw.contains(DSH_PLUGIN_ID)
+                && path
+                    .parent()
+                    .map(|dir| dsh_plugin_path(dir).exists())
+                    .unwrap_or(false)
+        }
+        AgentKind::Codex | AgentKind::Zcode | AgentKind::Claude => raw.contains(HOOK_MARKER),
     }
 }
 
@@ -548,7 +967,7 @@ fn run_init(args: AgentInitArgs, global: &GlobalArgs) -> Result<()> {
     let home = home_dir()?;
 
     if args.status {
-        let statuses: Vec<Value> = [AgentKind::Codex, AgentKind::Zcode, AgentKind::Agy]
+        let statuses: Vec<Value> = AgentKind::ALL
             .into_iter()
             .map(|a| {
                 let p = config_path_for(a, &home);
@@ -577,7 +996,7 @@ fn run_init(args: AgentInitArgs, global: &GlobalArgs) -> Result<()> {
             } else {
                 "未配置".dimmed()
             };
-            println!("  {:<24} {}  {}", name, badge, path.dimmed());
+            println!("  {:<26} {}  {}", name, badge, path.dimmed());
         }
         return Ok(());
     }
@@ -592,16 +1011,24 @@ fn run_init(args: AgentInitArgs, global: &GlobalArgs) -> Result<()> {
     if args.all || args.agy {
         targets.push(AgentKind::Agy);
     }
+    if args.all || args.claude {
+        targets.push(AgentKind::Claude);
+    }
+    if args.all || args.dsh {
+        targets.push(AgentKind::Dsh);
+    }
 
     if targets.is_empty() {
         if args.remove {
-            targets = vec![AgentKind::Codex, AgentKind::Zcode, AgentKind::Agy];
+            targets = AgentKind::ALL.to_vec();
         } else {
             return Err(CliError::Config(
                 "请指定要初始化的 Agent，例如:\n  \
                  code-buddy agent init --codex\n  \
                  code-buddy agent init --zcode\n  \
                  code-buddy agent init --agy\n  \
+                 code-buddy agent init --claude\n  \
+                 code-buddy agent init --dsh\n  \
                  code-buddy agent init --all"
                     .into(),
             ));
@@ -618,6 +1045,8 @@ fn run_init(args: AgentInitArgs, global: &GlobalArgs) -> Result<()> {
                 AgentKind::Codex => remove_codex_hooks(&path)?,
                 AgentKind::Zcode => remove_zcode_hooks(&path)?,
                 AgentKind::Agy => remove_agy_hooks(&path)?,
+                AgentKind::Claude => remove_claude_hooks(&path)?,
+                AgentKind::Dsh => remove_dsh_hooks(&dsh_home_dir(&home))?,
             };
             results.push(json!({
                 "agent": agent.as_str(),
@@ -645,6 +1074,8 @@ fn run_init(args: AgentInitArgs, global: &GlobalArgs) -> Result<()> {
                 AgentKind::Codex => install_codex_hooks(&path, &bin, &args.hub_host, args.hub_port)?,
                 AgentKind::Zcode => install_zcode_hooks(&path, &bin, &args.hub_host, args.hub_port)?,
                 AgentKind::Agy => install_agy_hooks(&path, &bin, &args.hub_host, args.hub_port)?,
+                AgentKind::Claude => install_claude_hooks(&path, &bin, &args.hub_host, args.hub_port)?,
+                AgentKind::Dsh => install_dsh_hooks(&dsh_home_dir(&home), &args.hub_host, args.hub_port)?,
             };
             results.push(json!({
                 "agent": agent.as_str(),
@@ -678,6 +1109,16 @@ fn run_init(args: AgentInitArgs, global: &GlobalArgs) -> Result<()> {
         }
         if targets.contains(&AgentKind::Zcode) {
             ui::warn("ZCode Desktop / CLI 提示: 配置已写入 ~/.zcode/cli/config.json 的 hooks.events 且开启 enabled=true；请在 ZCode 中执行 `/reload` 或重启 ZCode Desktop（可在 Settings → Hooks 检查）。");
+        }
+        if targets.contains(&AgentKind::Claude) {
+            ui::warn("Claude Desktop / Code 提示: 配置已写入 ~/.claude/settings.json（同时覆盖 Claude Desktop 的 Code 会话与 Claude Code CLI）；请重启会话或在会话中执行 `/hooks` 确认生效。");
+        }
+        if targets.contains(&AgentKind::Dsh) {
+            let plugin_p = dsh_plugin_path(&dsh_home_dir(&home));
+            ui::warn(&format!(
+                "DeepSeek Desktop (dsh) 提示: 已生成零依赖观测插件 {} 并注册至 cordis.patch.yml；请重启一次 DeepSeek Harness / dsh 生效。",
+                plugin_p.display()
+            ));
         }
         let serve_hint = if args.hub_port == 17890 && args.hub_host == "127.0.0.1" {
             "code-buddy agent serve".to_string()
@@ -782,16 +1223,16 @@ impl AgentHubState {
     pub fn load_demo_tasks(&mut self) {
         let now = Instant::now();
         let demos = [
-            (AgentKind::Codex, "demo-1", "重构全链路多通道蓝牙 BLE GATT 分包重传与断线自动恢复状态机", TaskStatus::Approval, "等待审批: git push --force-with-lease origin feat/ble-chunk-retransmit-v2", 258u64),
-            (AgentKind::Agy,   "demo-2", "设计 Agent 任务看板桌面原型与 1bpp 图标规范", TaskStatus::Confirm,  "LLM 提问待确认: 是否在超过 12 条任务时自动清理已完成项并重算分页？", 112),
-            (AgentKind::Codex, "demo-3", "补充 n4p 插件 CRC32 单元测试与边界用例验证", TaskStatus::Error,    "网络异常中断: upstream API gateway connection reset by peer (502)", 94),
-            (AgentKind::Zcode, "demo-4", "重构 cli stream WebSocket 心跳与退避重连", TaskStatus::Running, "正在运行 cargo test --release -- --nocapture", 485),
-            (AgentKind::Codex, "demo-5", "Worktree #2 固件 OTA 分区表签名校验", TaskStatus::Running, "分析 firmware/partitions.csv 校验逻辑", 340),
-            (AgentKind::Agy,   "demo-6", "实现 desktop.push_data RPC 接口", TaskStatus::Running, "编辑 firmware/components/note4_cli/note4_cli_rpc.cc", 215),
-            (AgentKind::Zcode, "demo-7", "新增 HTTP SSE 断线退避重试机制", TaskStatus::Running, "编写 transport/wifi.rs 单元测试", 162),
-            (AgentKind::Codex, "demo-8", "排查 Mac mDNS 偶发发现延迟", TaskStatus::Running, "检查 _codebuddy._tcp.local. 广播 TTL", 78),
-            (AgentKind::Agy,   "demo-9", "优化 24x24 1bpp Agent 图标像素", TaskStatus::Done, "已输出 codex/agy/zcode PNG 资产", 134),
-            (AgentKind::Zcode, "demo-10", "更新 README_zh 按键操作说明", TaskStatus::Done, "已完成 2 处文档同步", 52),
+            (AgentKind::Codex,  "demo-1", "重构全链路多通道蓝牙 BLE GATT 分包重传与断线自动恢复状态机", TaskStatus::Approval, "等待审批: git push --force-with-lease origin feat/ble-chunk-retransmit-v2", 258u64),
+            (AgentKind::Claude, "demo-2", "审查多 Agent 聚合协议兼容性与 Hook 并发安全边界", TaskStatus::Confirm,  "待确认: 是否为 Claude Desktop 同时启用 Notification 兜底监听？", 142),
+            (AgentKind::Dsh,    "demo-3", "验证 DeepSeek Desktop Cordis 观测插件异常断连恢复", TaskStatus::Error,    "异常中断: upstream API gateway connection reset by peer (502)", 94),
+            (AgentKind::Agy,    "demo-4", "设计 Agent 任务看板桌面原型与 1bpp 图标规范", TaskStatus::Running, "正在生成 claude/dsh 24x24 1bpp 像素资产", 485),
+            (AgentKind::Zcode,  "demo-5", "重构 cli stream WebSocket 心跳与退避重连", TaskStatus::Running, "正在运行 cargo test --release -- --nocapture", 340),
+            (AgentKind::Dsh,    "demo-6", "优化 DeepSeek Harness 会话标题提取与子 Agent 过滤", TaskStatus::Running, "执行: cargo test agent::tests", 215),
+            (AgentKind::Claude, "demo-7", "补充 n4p 插件 CRC32 单元测试与边界用例验证", TaskStatus::Running, "编辑 cli/src/n4p.rs 校验逻辑", 162),
+            (AgentKind::Codex,  "demo-8", "排查 Mac mDNS 偶发发现延迟", TaskStatus::Running, "检查 _codebuddy._tcp.local. 广播 TTL", 78),
+            (AgentKind::Agy,    "demo-9", "更新桌面 2 工厂内置 .n4p 头文件", TaskStatus::Done, "已输出 default_desktop2_n4p.h", 134),
+            (AgentKind::Zcode,  "demo-10", "更新 README_zh 与 CLI 使用说明", TaskStatus::Done, "已完成文档同步", 52),
         ];
 
         for (agent, sid, title, status, detail, sec) in demos {
@@ -883,8 +1324,17 @@ impl AgentHubState {
         let raw_prompt = extract_raw_prompt(payload);
         let prompt_title = raw_prompt.map(|raw| compact_one_line(raw, 48));
 
+        // 0. Claude Code / Desktop subagent hooks carry `agent_id` while sharing the main
+        //    conversation's `session_id`. Ignore them without poisoning `ignored_sessions`.
+        if agent == AgentKind::Claude && has_claude_subagent_marker(payload) {
+            return IngestOutcome::Ignored(format!(
+                "[{}] 忽略子 Agent 回调事件 ({event})",
+                agent.short_label()
+            ));
+        }
+
         // 1. Filter out app-generated / internal / background / subagent sessions across
-        //    Codex Desktop, ZCode, and Antigravity (e.g. Codex Desktop's post-turn
+        //    Codex Desktop, ZCode, Antigravity, Claude, and DSH (e.g. Codex Desktop's post-turn
         //    "This is an app-generated request for a suggested..." helper conversation).
         if let Some(reason) = detect_internal_hook_reason(payload, raw_prompt) {
             if !self.tasks.contains_key(&key) {
@@ -913,15 +1363,35 @@ impl AgentHubState {
             }
         }
 
+        // 2.5 Metadata-only title updates (e.g. DSH `session/title`) refine an existing card's
+        //     title without materializing phantom cards or touching status/timers.
+        if event == "SessionTitle" {
+            if let Some(record) = self.tasks.get_mut(&key) {
+                if let Some(t) = prompt_title.filter(|s| !s.is_empty()) {
+                    record.title = t;
+                    record.updated_at = now;
+                    return IngestOutcome::Updated(format!(
+                        "[{}] 更新标题 -> {}",
+                        agent.short_label(),
+                        record.title
+                    ));
+                }
+            }
+            return IngestOutcome::Ignored(format!(
+                "[{}] 忽略未激活会话的标题更新 ({event})",
+                agent.short_label()
+            ));
+        }
+
         // 3. Do not materialize empty/phantom task cards on bare `SessionStart` (e.g. opening
         //    an idle composer tab or pre-warming an internal helper thread), empty
-        //    `UserPromptSubmit`, orphan `Stop` / `SessionEnd` events without a user prompt,
-        //    or Codex Desktop internal background threads lacking both prompt and cwd
+        //    `UserPromptSubmit`, orphan `Stop` / `SessionEnd` / `TurnStart` events without a user
+        //    prompt, or Codex Desktop internal background threads lacking both prompt and cwd
         //    (which previously fell back to the placeholder title "Codex 任务").
         if !self.tasks.contains_key(&key) && prompt_title.is_none() {
             if matches!(
                 event,
-                "SessionStart" | "UserPromptSubmit" | "Stop" | "SessionEnd"
+                "SessionStart" | "TurnStart" | "UserPromptSubmit" | "Stop" | "StopFailure" | "SessionEnd"
             ) {
                 return IngestOutcome::Ignored(format!(
                     "[{}] 忽略无用户输入的会话事件 ({event})",
@@ -949,7 +1419,7 @@ impl AgentHubState {
 
         let tool_name = extract_tool_name(payload);
         let tool_summary = extract_tool_summary(payload);
-        let err_msg = first_str(payload, &["error", "error_message", "reason"]);
+        let err_msg = first_str(payload, &["error", "error_message", "error_details", "reason"]);
         let term_reason = first_str(payload, &["terminationReason", "termination_reason"]);
         let is_interrupt = payload
             .get("is_interrupt")
@@ -963,9 +1433,40 @@ impl AgentHubState {
             "PermissionRequest" => {
                 let target = tool_summary
                     .clone()
+                    .or_else(|| err_msg.map(|s| compact_one_line(s, 48)))
                     .or_else(|| tool_name.clone())
                     .unwrap_or_else(|| "权限操作".into());
                 (TaskStatus::Approval, format!("等待审批: {target}"))
+            }
+            "Notification" => {
+                let ntype = first_str(payload, &["notification_type", "notificationType"])
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let msg = first_str(payload, &["message", "title"])
+                    .map(|s| compact_one_line(s, 48));
+                match ntype.as_str() {
+                    "permission_prompt" => (
+                        TaskStatus::Approval,
+                        format!(
+                            "等待审批: {}",
+                            msg.unwrap_or_else(|| "需要确认工具权限".into())
+                        ),
+                    ),
+                    "elicitation_dialog" => (
+                        TaskStatus::Confirm,
+                        format!(
+                            "待确认: {}",
+                            msg.unwrap_or_else(|| "需要用户输入确认".into())
+                        ),
+                    ),
+                    _ => {
+                        return IngestOutcome::Ignored(format!(
+                            "[{}] 忽略非交互通知 ({})",
+                            agent.short_label(),
+                            if ntype.is_empty() { "unknown" } else { &ntype }
+                        ));
+                    }
+                }
             }
             "PreToolUse" => {
                 let tn = tool_name.as_deref().unwrap_or("");
@@ -1001,6 +1502,13 @@ impl AgentHubState {
                 }
             }
             "Interrupt" => (TaskStatus::Error, "任务被中断".to_string()),
+            "StopFailure" => {
+                let reason = err_msg
+                    .filter(|s| !s.is_empty())
+                    .map(|s| compact_one_line(s, 36))
+                    .unwrap_or_else(|| "API 或网络异常".into());
+                (TaskStatus::Error, format!("异常中断: {reason}"))
+            }
             "Stop" => {
                 let tr = term_reason.unwrap_or("");
                 if tr == "ERROR"
@@ -1027,7 +1535,7 @@ impl AgentHubState {
             }
             "SessionEnd" => (TaskStatus::Done, "会话已结束".to_string()),
             "SessionStart" => (TaskStatus::Running, "会话已启动".to_string()),
-            "UserPromptSubmit" | "PreInvocation" | "PreModelRequest" => {
+            "UserPromptSubmit" | "TurnStart" | "PreInvocation" | "PreModelRequest" => {
                 (TaskStatus::Running, "模型思考与规划中".to_string())
             }
             "PostInvocation" | "PostModelRequest" => {
@@ -1069,7 +1577,7 @@ impl AgentHubState {
         // Reset/freeze elapsed clock cleanly on lifecycle boundaries
         let restarting_turn = matches!(
             event,
-            "UserPromptSubmit" | "SessionStart"
+            "UserPromptSubmit" | "TurnStart" | "SessionStart"
         ) || (matches!(event, "PreInvocation")
             && matches!(prev_status, Some(TaskStatus::Done) | Some(TaskStatus::Error)));
 
@@ -1148,9 +1656,11 @@ impl AgentHubState {
         let count_codex = list.iter().filter(|t| t.agent == AgentKind::Codex).count();
         let count_agy = list.iter().filter(|t| t.agent == AgentKind::Agy).count();
         let count_zcode = list.iter().filter(|t| t.agent == AgentKind::Zcode).count();
+        let count_claude = list.iter().filter(|t| t.agent == AgentKind::Claude).count();
+        let count_dsh = list.iter().filter(|t| t.agent == AgentKind::Dsh).count();
 
         let footer_left = if !hub_online {
-            "支持: Codex / AGY / ZCode".to_string()
+            "支持: Codex/AGY/ZCode/Claude/DSH".to_string()
         } else if total == 0 {
             "Hooks 就绪 · 按需推送".to_string()
         } else {
@@ -1163,6 +1673,12 @@ impl AgentHubState {
             }
             if count_zcode > 0 {
                 parts.push(format!("ZCode {count_zcode}"));
+            }
+            if count_claude > 0 {
+                parts.push(format!("Claude {count_claude}"));
+            }
+            if count_dsh > 0 {
+                parts.push(format!("DSH {count_dsh}"));
             }
             parts.join("  ")
         };
@@ -1262,9 +1778,32 @@ fn extract_raw_prompt(val: &Value) -> Option<&str> {
     )
 }
 
+fn has_claude_subagent_marker(payload: &Value) -> bool {
+    for key in [
+        "agent_id",
+        "agentId",
+        "agent_transcript_path",
+        "agentTranscriptPath",
+    ] {
+        if let Some(v) = payload.get(key).and_then(|v| v.as_str()) {
+            if !v.trim().is_empty() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Detect whether a hook payload belongs to an app-generated, background, compaction,
 /// or subagent utility request rather than a user-initiated conversation.
 fn detect_internal_hook_reason(payload: &Value, raw_prompt: Option<&str>) -> Option<String> {
+    // 0. DSH delegated subagent depth (> 0)
+    for key in ["delegationDepth", "delegation_depth"] {
+        if payload.get(key).and_then(|v| v.as_u64()).unwrap_or(0) > 0 {
+            return Some(format!("subagent ({key}>0)"));
+        }
+    }
+
     // 1. Explicit boolean flags for internal/background/subagent/app-generated requests
     for key in [
         "is_internal",
@@ -1422,6 +1961,9 @@ fn extract_tool_summary(val: &Value) -> Option<String> {
                 .unwrap_or(path);
             return Some(compact_one_line(base, 48));
         }
+        if let Some(detail) = first_str(a, &["description", "pattern", "query", "url"]) {
+            return Some(compact_one_line(detail, 48));
+        }
     }
     None
 }
@@ -1479,7 +2021,7 @@ async fn run_serve(args: AgentServeArgs, global: &GlobalArgs) -> Result<()> {
     let ttl_sec = args.heartbeat.saturating_mul(2).saturating_add(20).max(45);
 
     ui::section("Agent 本地状态聚合服务 (Hub)");
-    ui::kv("HTTP Hook 入口", format!("http://{bind_addr}/hook/{{codex|zcode|agy}}"));
+    ui::kv("HTTP Hook 入口", format!("http://{bind_addr}/hook/{{codex|zcode|agy|claude|dsh}}"));
     ui::kv("状态查询 API", format!("http://{bind_addr}/status"));
     ui::kv("WebSocket 广播", format!("ws://{bind_addr}/ws"));
     ui::kv(
@@ -2124,5 +2666,208 @@ mod tests {
 
         let payload = hub.build_device_payload("desktop2_agent", None, 90, true);
         assert_eq!(payload["items"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn claude_init_preserves_settings_and_is_idempotent() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(
+            &path,
+            r#"{"theme":"dark-ansi","env":{"FOO":"bar"},"hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo custom"}]}]}}"#,
+        )
+        .unwrap();
+
+        install_claude_hooks(&path, "/usr/local/bin/code-buddy", "127.0.0.1", 17890).unwrap();
+        install_claude_hooks(&path, "/usr/local/bin/code-buddy", "127.0.0.1", 17890).unwrap();
+
+        assert!(check_installed(AgentKind::Claude, &path));
+        let val: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(val["theme"], "dark-ansi");
+        assert_eq!(val["env"]["FOO"], "bar");
+        assert_eq!(val["hooks"]["Stop"].as_array().unwrap().len(), 2);
+        assert_eq!(val["hooks"]["PermissionRequest"].as_array().unwrap().len(), 1);
+        assert_eq!(val["hooks"]["Notification"].as_array().unwrap().len(), 1);
+        assert_eq!(val["hooks"]["StopFailure"].as_array().unwrap().len(), 1);
+
+        let removed = remove_claude_hooks(&path).unwrap();
+        assert_eq!(removed, 10);
+        assert!(!check_installed(AgentKind::Claude, &path));
+        let after: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(after["theme"], "dark-ansi");
+        assert_eq!(after["hooks"]["Stop"].as_array().unwrap().len(), 1);
+        assert!(after["hooks"].get("StopFailure").is_none());
+    }
+
+    #[test]
+    fn dsh_init_writes_plugin_patches_cordis_and_removes_cleanly() {
+        let dir = tempdir().unwrap();
+        let dsh_home = dir.path().join(".dsh");
+        fs::create_dir_all(&dsh_home).unwrap();
+        let patch_path = dsh_home.join("cordis.patch.yml");
+        fs::write(
+            &patch_path,
+            "- insert:\n    - id: rea-mcp\n      name: \"@deepseek-ai/dsh-mcp-client\"\n",
+        )
+        .unwrap();
+
+        install_dsh_hooks(&dsh_home, "127.0.0.1", 17890).unwrap();
+        install_dsh_hooks(&dsh_home, "127.0.0.1", 18080).unwrap();
+
+        assert!(check_installed(AgentKind::Dsh, &patch_path));
+        let plugin_path = dsh_plugin_path(&dsh_home);
+        assert!(plugin_path.exists());
+        let plugin_src = fs::read_to_string(&plugin_path).unwrap();
+        assert!(plugin_src.contains("ctx.on('session/event'"));
+
+        let patched = fs::read_to_string(&patch_path).unwrap();
+        assert!(patched.contains("id: rea-mcp"));
+        assert_eq!(patched.matches(DSH_PATCH_START).count(), 1);
+        assert!(patched.contains("hubPort: 18080"));
+        assert!(!patched.contains("hubPort: 17890"));
+
+        let removed = remove_dsh_hooks(&dsh_home).unwrap();
+        assert_eq!(removed, 2);
+        assert!(!check_installed(AgentKind::Dsh, &patch_path));
+        assert!(!plugin_path.exists());
+        let restored = fs::read_to_string(&patch_path).unwrap();
+        assert!(restored.contains("id: rea-mcp"));
+        assert!(!restored.contains(DSH_PLUGIN_ID));
+    }
+
+    #[test]
+    fn dsh_init_handles_empty_flow_array_patch_file() {
+        let dir = tempdir().unwrap();
+        let dsh_home = dir.path().join(".dsh");
+        fs::create_dir_all(&dsh_home).unwrap();
+        let patch_path = dsh_home.join("cordis.patch.yml");
+        fs::write(&patch_path, "# user comment\n[]\n").unwrap();
+
+        install_dsh_hooks(&dsh_home, "127.0.0.1", 17890).unwrap();
+        let patched = fs::read_to_string(&patch_path).unwrap();
+        assert!(patched.contains("# user comment"));
+        assert!(!patched.lines().any(|l| l.trim() == "[]"));
+        assert!(patched.contains("id: code-buddy-agent-monitor"));
+
+        let removed = remove_dsh_hooks(&dsh_home).unwrap();
+        assert_eq!(removed, 2);
+    }
+
+    #[test]
+    fn claude_and_dsh_lifecycle_notifications_titles_and_subagent_filtering() {
+        let mut hub = AgentHubState::new(Duration::from_secs(180));
+
+        // 1. Claude main session + subagent event sharing the same session_id
+        assert!(matches!(
+            hub.ingest_hook(
+                AgentKind::Claude,
+                "UserPromptSubmit",
+                &json!({"session_id": "cl-1", "cwd": "/repo/note4", "prompt": "实现 Claude Desktop 接入"})
+            ),
+            IngestOutcome::Updated(_)
+        ));
+        // Subagent hook with agent_id must be ignored without corrupting the main session
+        assert!(matches!(
+            hub.ingest_hook(
+                AgentKind::Claude,
+                "PostToolUseFailure",
+                &json!({"session_id": "cl-1", "agent_id": "sub-99", "tool_name": "Bash", "error": "exit 1"})
+            ),
+            IngestOutcome::Ignored(_)
+        ));
+        // Idle notification is ignored; elicitation_dialog maps to Confirm; StopFailure maps to Error
+        assert!(matches!(
+            hub.ingest_hook(
+                AgentKind::Claude,
+                "Notification",
+                &json!({"session_id": "cl-1", "notification_type": "idle_prompt", "message": "Idle"})
+            ),
+            IngestOutcome::Ignored(_)
+        ));
+        assert!(matches!(
+            hub.ingest_hook(
+                AgentKind::Claude,
+                "Notification",
+                &json!({"session_id": "cl-1", "notification_type": "elicitation_dialog", "message": "确认部署参数"})
+            ),
+            IngestOutcome::Updated(_)
+        ));
+
+        // 2. DSH session: user prompt -> title refinement -> approval/asked -> subagent ignored
+        assert!(matches!(
+            hub.ingest_hook(
+                AgentKind::Dsh,
+                "SessionTitle",
+                &json!({"session_id": "dsh-orphan", "prompt": "未激活会话"})
+            ),
+            IngestOutcome::Ignored(_)
+        ));
+        assert!(matches!(
+            hub.ingest_hook(
+                AgentKind::Dsh,
+                "UserPromptSubmit",
+                &json!({"session_id": "dsh-1", "cwd": "/repo/note4", "prompt": "帮我检查 DeepSeek 桌面插件"})
+            ),
+            IngestOutcome::Updated(_)
+        ));
+        assert!(matches!(
+            hub.ingest_hook(
+                AgentKind::Dsh,
+                "SessionTitle",
+                &json!({"session_id": "dsh-1", "prompt": "检查 DeepSeek 桌面插件"})
+            ),
+            IngestOutcome::Updated(_)
+        ));
+        assert!(matches!(
+            hub.ingest_hook(
+                AgentKind::Dsh,
+                "PermissionRequest",
+                &json!({"session_id": "dsh-1", "tool_name": "bash", "reason": "git push origin main"})
+            ),
+            IngestOutcome::Updated(_)
+        ));
+        assert!(matches!(
+            hub.ingest_hook(
+                AgentKind::Dsh,
+                "UserPromptSubmit",
+                &json!({"session_id": "dsh-sub", "delegationDepth": 1, "prompt": "subagent work"})
+            ),
+            IngestOutcome::Ignored(_)
+        ));
+
+        let payload = hub.build_device_payload("desktop2_agent", None, 90, true);
+        let items = payload["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["agent"], "dsh");
+        assert_eq!(items[0]["status"], "approval");
+        assert_eq!(items[0]["title"], "检查 DeepSeek 桌面插件");
+        assert!(items[0]["detail"].as_str().unwrap().contains("git push origin main"));
+
+        assert_eq!(items[1]["agent"], "claude");
+        assert_eq!(items[1]["status"], "confirm");
+        assert_eq!(items[1]["title"], "实现 Claude Desktop 接入");
+
+        let footer = payload["vars"]["agent.footer_left"].as_str().unwrap();
+        assert!(footer.contains("Claude 1"));
+        assert!(footer.contains("DSH 1"));
+
+        // Claude StopFailure -> Error
+        assert!(matches!(
+            hub.ingest_hook(
+                AgentKind::Claude,
+                "StopFailure",
+                &json!({"session_id": "cl-1", "error": "rate limit exceeded"})
+            ),
+            IngestOutcome::Updated(_)
+        ));
+        let payload2 = hub.build_device_payload("desktop2_agent", None, 90, true);
+        let claude_item = payload2["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|it| it["agent"] == "claude")
+            .unwrap();
+        assert_eq!(claude_item["status"], "error");
+        assert!(claude_item["detail"].as_str().unwrap().contains("rate limit exceeded"));
     }
 }

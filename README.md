@@ -43,7 +43,7 @@ The default daily standby desktop (~3.5 KB `.n4p`), designed for distraction-fre
 
 A dedicated real-time monitor for AI coding agents running on your computer, turning the e-paper display into an always-visible **Agent Mission Control**:
 
-- **Multi-Agent Unified Monitoring**: Simultaneously tracks concurrent tasks from **Codex (Desktop / CLI)**, **Antigravity (AGY)**, and **ZCode CLI** via non-destructive Hooks (`code-buddy agent init --all`) aggregated by a lightweight local Hub (`code-buddy agent serve`) and pushed over **Wi-Fi / BLE / USB**.
+- **Multi-Agent Unified Monitoring**: Simultaneously tracks concurrent tasks from **Codex (Desktop / CLI)**, **Antigravity (AGY)**, **ZCode CLI**, **Claude Desktop / Code**, and **DeepSeek Desktop (`dsh`)** via non-destructive Hooks / Cordis observer plugins (`code-buddy agent init --all`) aggregated by a lightweight local Hub (`code-buddy agent serve`) and pushed over **Wi-Fi / BLE / USB**.
 - **High-Contrast 1bpp Priority Alerting**: Urgent tasks automatically sort to the top with unmistakable visual cues so you immediately notice when an agent needs your attention:
   - **Approval (`待审批`)**: Solid 4px left alert bar + inverted lock pill + top `! 需处理 N` summary badge when an agent requests permission (e.g. shell command / git push).
   - **Confirm (`待确认`)**: Solid 4px left alert bar + inverted `? 待确认` pill when the LLM asks a clarifying question waiting for your reply.
@@ -68,7 +68,7 @@ A dedicated real-time monitor for AI coding agents running on your computer, tur
 **Quick start for Desktop 2 (Agent Monitoring):**
 
 ```bash
-# 1. Initialize Hooks for Codex / Antigravity / ZCode (non-destructive, creates .bak)
+# 1. Initialize Hooks/Plugins for Codex / Antigravity / ZCode / Claude / DSH (non-destructive, creates .bak)
 code-buddy agent init --all
 
 # 2. Start the local Agent Hub & push live task status to Note 4 (add --demo to preview 10 sample tasks)
@@ -251,7 +251,7 @@ See [plugins/README.md](./plugins/README.md) for the complete schema, supported 
 - [x] Permanent Minus-One Screen (system gauges + UTF-8 live text stream viewer)
 - [x] Single-file `.n4p` desktop plugin runtime & transactional rollback manager
 - [x] Companion Rust CLI subproject (push/replace `.n4p` plugins, live log/WebSocket/HTTP text streaming, device diagnostics over BLE/Wi-Fi/USB)
-- [x] Desktop 2 Multi-Agent Task Board (`desktop2_agent.n4p`) + CLI Hooks Hub for Codex, Antigravity & ZCode
+- [x] Desktop 2 Multi-Agent Task Board (`desktop2_agent.n4p`) + CLI Hooks Hub for Codex, Antigravity, ZCode, Claude Desktop / Code & DeepSeek Desktop (`dsh`)
 - [x] Multi-day standby power & long-run stability hardening (tickless light sleep, BLE modem sleep, PSRAM TLS offload, shadow-diff EPD skip, Wi-Fi auto-reconnect)
 - [ ] Additional community desktop plugins (Pomodoro, GitHub/CI monitor, Calendar/Todo)
 - [ ] Over-the-Air (OTA) firmware updates

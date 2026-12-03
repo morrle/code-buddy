@@ -164,6 +164,8 @@ private:
     uint32_t push_ttl_sec_ = 90;
     mutable bool expired_rendered_ = false;
     Note4WeatherSnapshot last_weather_ = {};
+    Note4QuoteSnapshot last_quote_ = {};
+    int64_t last_quote_sync_us_ = 0;
     Note4PluginHostContext host_ctx_ = {};
 };
 

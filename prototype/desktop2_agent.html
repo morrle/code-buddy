@@ -773,7 +773,7 @@
   <main class="stage">
     <div class="stage-header">
       <h1>Zectrix NOTE4 · 桌面 2 原型（Agent 任务看板 · 400×300）</h1>
-      <p>支持多 Agent 并发任务监控（Codex / ZCode / Antigravity），纯 1bpp 强对比分级预警，直接映射 .n4p 插件绘制原语</p>
+      <p>支持多 Agent 并发任务监控（Codex / ZCode / Antigravity / Claude / DSH），纯 1bpp 强对比分级预警，直接映射 .n4p 插件绘制原语</p>
     </div>
 
     <div class="toolbar">
@@ -1025,6 +1025,25 @@
           <path d="M7 7.5 H17 L7 16.5 H17" fill="none" stroke="${paper}" stroke-width="2.6" stroke-linecap="square" stroke-linejoin="miter"/>
         </svg>`;
       }
+      if (agent === 'claude') {
+        // Claude: Outlined rounded badge with Claude's signature 8-ray starburst
+        return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" aria-hidden="true">
+          <rect x="1.2" y="1.2" width="21.6" height="21.6" rx="5" fill="${paper}" stroke="${ink}" stroke-width="2"/>
+          <line x1="12" y1="5" x2="12" y2="19" stroke="${ink}" stroke-width="2" stroke-linecap="round"/>
+          <line x1="5" y1="12" x2="19" y2="12" stroke="${ink}" stroke-width="2" stroke-linecap="round"/>
+          <line x1="7" y1="7" x2="17" y2="17" stroke="${ink}" stroke-width="2" stroke-linecap="round"/>
+          <line x1="17" y1="7" x2="7" y2="17" stroke="${ink}" stroke-width="2" stroke-linecap="round"/>
+          <circle cx="12" cy="12" r="2.2" fill="${ink}"/>
+        </svg>`;
+      }
+      if (agent === 'dsh') {
+        // DeepSeek Desktop (dsh): Solid rounded badge with crisp whale silhouette
+        return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" aria-hidden="true">
+          <rect x="1" y="1" width="22" height="22" rx="5" fill="${ink}"/>
+          <path d="M5.2 12.2 C5.2 8.2 8.2 6.2 11.4 6.2 C14.4 6.2 15.8 8.3 16.2 10.6 C17.3 9.7 18.2 8.6 19.4 8.2 C19.5 10.1 18.4 11.8 17.2 12.5 C16.3 15.8 13.8 17.6 10.4 17.6 C7.2 17.6 5.2 15.6 5.2 12.2 Z" fill="${paper}"/>
+          <circle cx="8.2" cy="10.6" r="1.1" fill="${ink}"/>
+        </svg>`;
+      }
       // Fallback generic agent icon
       return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" aria-hidden="true">
         <rect x="1.5" y="1.5" width="21" height="21" rx="5" fill="none" stroke="${ink}" stroke-width="2"/>
@@ -1072,9 +1091,11 @@
     // Status Definitions & Presets
     // =========================================================================
     const AGENT_META = {
-      codex: { label: 'Codex', short: 'Codex' },
-      agy:   { label: 'Antigravity', short: 'AGY' },
-      zcode: { label: 'ZCode', short: 'ZCode' },
+      codex:  { label: 'Codex', short: 'Codex' },
+      agy:    { label: 'Antigravity', short: 'AGY' },
+      zcode:  { label: 'ZCode', short: 'ZCode' },
+      claude: { label: 'Claude Desktop / Code', short: 'Claude' },
+      dsh:    { label: 'DeepSeek Desktop (dsh)', short: 'DSH' },
     };
 
     const STATUS_META = {
@@ -1242,6 +1263,8 @@
               ${agentIconSvg('codex', 24)}
               ${agentIconSvg('agy', 24)}
               ${agentIconSvg('zcode', 24)}
+              ${agentIconSvg('claude', 24)}
+              ${agentIconSvg('dsh', 24)}
             </div>
             <div class="empty-title">本地 Agent 聚合服务未开启</div>
             <div class="empty-sub">在电脑终端运行以下指令即可实时接收任务状态</div>
@@ -1255,9 +1278,11 @@
               ${agentIconSvg('codex', 24)}
               ${agentIconSvg('agy', 24)}
               ${agentIconSvg('zcode', 24)}
+              ${agentIconSvg('claude', 24)}
+              ${agentIconSvg('dsh', 24)}
             </div>
             <div class="empty-title">当前无活跃 Agent 任务</div>
-            <div class="empty-sub">已接入 Codex · Antigravity · ZCode<br/>任一任务启动、待确认或待审批时将即时刷新</div>
+            <div class="empty-sub">已接入 Codex · AGY · ZCode · Claude · DSH<br/>任一任务启动、待确认或待审批时将即时刷新</div>
           </div>
         `;
       } else {
@@ -1290,16 +1315,16 @@
       }
 
       // Footer breakdown by agent
-      const counts = { codex: 0, agy: 0, zcode: 0 };
+      const counts = { codex: 0, agy: 0, zcode: 0, claude: 0, dsh: 0 };
       ordered.forEach(t => { if (counts[t.agent] !== undefined) counts[t.agent]++; });
 
       let footerLeftHtml = '';
       if (state.hub === 'offline') {
-        footerLeftHtml = `<span class="footer-agent-chip">支持: Codex / AGY / ZCode</span>`;
+        footerLeftHtml = `<span class="footer-agent-chip">支持: Codex/AGY/ZCode/Claude/DSH</span>`;
       } else if (ordered.length === 0) {
         footerLeftHtml = `<span class="footer-agent-chip">Hooks 就绪 · 按需推送</span>`;
       } else {
-        footerLeftHtml = ['codex', 'agy', 'zcode']
+        footerLeftHtml = ['codex', 'agy', 'zcode', 'claude', 'dsh']
           .filter(k => counts[k] > 0)
           .map(k => `<span class="footer-agent-chip">${agentIconSvg(k, 13)}<span>${AGENT_META[k].short} ${counts[k]}</span></span>`)
           .join('');
@@ -1356,6 +1381,8 @@
               <option value="codex" ${t.agent === 'codex' ? 'selected' : ''}>Codex</option>
               <option value="agy" ${t.agent === 'agy' ? 'selected' : ''}>Antigravity</option>
               <option value="zcode" ${t.agent === 'zcode' ? 'selected' : ''}>ZCode</option>
+              <option value="claude" ${t.agent === 'claude' ? 'selected' : ''}>Claude</option>
+              <option value="dsh" ${t.agent === 'dsh' ? 'selected' : ''}>DSH</option>
             </select>
             <select class="ed-status" style="width:110px">
               <option value="approval" ${t.status === 'approval' ? 'selected' : ''}>待审批</option>
@@ -1471,7 +1498,7 @@
     });
 
     document.getElementById('addTaskBtn').addEventListener('click', () => {
-      const agents = ['codex', 'agy', 'zcode'];
+      const agents = ['codex', 'agy', 'zcode', 'claude', 'dsh'];
       const agent = agents[state.tasks.length % agents.length];
       state.hub = 'online';
       document.getElementById('hubSelect').value = 'online';

@@ -43,7 +43,7 @@ code-buddy 将所有桌面页面解耦为可热插拔的单文件 `.n4p` 插件�
 
 专为 AI 编程开发者打造的实时任务看板，让桌面墨水屏变身常驻可见的 **Agent 执行态势中控台**：
 
-- **多 Agent 统一接入与实时监控**：同时监控本机并发运行的 **Codex（Desktop / CLI）**、**Antigravity（AGY）** 与 **ZCode CLI** 任务状态。通过 `code-buddy agent init --all` 无损注入 Hooks（自动备份原配置），由本地轻量聚合服务 `code-buddy agent serve` 汇总状态并通过 **Wi-Fi / BLE / USB** 实时推送到设备桌面。
+- **多 Agent 统一接入与实时监控**：同时监控本机并发运行的 **Codex（Desktop / CLI）**、**Antigravity（AGY）**、**ZCode CLI**、**Claude Desktop / Code** 与 **DeepSeek Desktop（`dsh`）** 任务状态。通过 `code-buddy agent init --all` 无损注入 Hooks / Cordis 观测插件（自动备份原配置），由本地轻量聚合服务 `code-buddy agent serve` 汇总状态并通过 **Wi-Fi / BLE / USB** 实时推送到设备桌面。
 - **纯 1bpp 高对比度分级预警**：紧急项自动置顶，确保 Agent 需要人工介入时一眼捕捉：
   - **待审批（`Approval`）**：左侧 4px 实心告警竖条 + 反白锁形胶囊 + 顶部 `! 需处理 N` 汇总徽标，即时提醒命令行执行 / Git Push 等权限审批请求。
   - **待确认（`Confirm`）**：左侧 4px 实心告警竖条 + 反白 `? 待确认` 胶囊，精准捕获 LLM 提问等待确认的场景（且不覆盖宿主工具原有权限弹窗）。
@@ -68,7 +68,7 @@ code-buddy 将所有桌面页面解耦为可热插拔的单文件 `.n4p` 插件�
 **桌面 2（Agent 任务看板）快速启用：**
 
 ```bash
-# 1. 一键初始化 Codex / Antigravity / ZCode Hooks（无损合并并自动生成 .bak 备份）
+# 1. 一键初始化 Codex / Antigravity / ZCode / Claude / DSH Hooks（无损合并并自动生成 .bak 备份）
 code-buddy agent init --all
 
 # 2. 启动本地 Agent 聚合服务并实时推送到 Note 4（追加 --demo 可预置 10 条示例任务体验翻页）
@@ -251,7 +251,7 @@ python3 plugins/tools/pack_plugin.py --verify plugins/dist/desktop1_weather.n4p
 - [x] 永久负一屏（系统资源监控 + UTF-8 实时文本流视图）
 - [x] 单文件 `.n4p` 桌面插件运行时与事务回退管理器
 - [x] Rust 配套 CLI 子项目（通过 BLE / Wi-Fi / USB 推送新增/替换 `.n4p` 插件、实时日志与 WebSocket/HTTP 文本流推送、设备诊断与固件备份）
-- [x] 桌面 2 多 Agent 任务监控看板（`desktop2_agent.n4p`）与 Codex / Antigravity / ZCode Hooks 聚合服务
+- [x] 桌面 2 多 Agent 任务监控看板（`desktop2_agent.n4p`）与 Codex / Antigravity / ZCode / Claude / DSH 聚合服务
 - [x] 多日待机低功耗与长稳运行加固（Tickless 自动浅睡、BLE Modem Sleep、mbedTLS PSRAM 卸载、帧缓冲比对跳过无效刷新、Wi-Fi 自动退避重连）
 - [ ] 更多社区桌面插件（番茄钟、GitHub/CI 状态看板、日程待办）
 - [ ] OTA 无线固件升级

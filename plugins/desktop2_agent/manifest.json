@@ -1,7 +1,7 @@
 {
   "id": "desktop2_agent",
   "name": "Agent 看板",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "author": "Zectrix NOTE4",
   "api_version": 1,
   "data_sources": [],
@@ -11,7 +11,7 @@
     "agent.summary_urgent": "0",
     "agent.summary_pill": "未连接 HUB",
     "agent.summary_meta": "需运行 CLI 启动聚合服务",
-    "agent.footer_left": "支持: Codex / AGY / ZCode",
+    "agent.footer_left": "支持: Codex/AGY/ZCode/Claude/DSH",
     "agent.footer_right": "离线待命",
     "items.count": "0",
     "items.has_any": "0",

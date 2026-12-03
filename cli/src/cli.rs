@@ -27,7 +27,7 @@ use crate::protocol::{BackupScope, RefreshTarget, TransportKind, WifiMode};
   code-buddy desktop import ./my_desk.n4p -s 2    # 替换已存在的桌面 2（禁止跳号）\n  \
   code-buddy logs -f                              # 类似 tail -f 实时查看固件输出日志\n  \
   code-buddy stream log /var/log/app.log          # 推送本地日志/HTTP/WS 流到负一屏\n  \
-  code-buddy agent init --codex --zcode --agy     # 一键初始化各 Agent 的 hooks 配置\n  \
+  code-buddy agent init --all                     # 一键初始化各 Agent 的 hooks 配置\n  \
   code-buddy agent serve                          # 按需启动本地 Agent 状态聚合服务并推到桌面 2"
 )]
 pub struct Cli {
@@ -124,7 +124,7 @@ pub enum Commands {
     /// 向固件负一屏推送实时文本流（支持 HTTP / WebSocket / 日志流）
     Stream(StreamArgs),
 
-    /// 管理 Agent（Codex / ZCode / Antigravity）Hooks 配置与本地状态聚合推送服务
+    /// 管理 Agent（Codex / ZCode / Antigravity / Claude / DSH）Hooks 配置与本地状态聚合推送服务
     Agent(AgentArgs),
 
     /// 查看 CLI 版本、构建信息与支持的协议/连接方式
@@ -603,7 +603,7 @@ pub struct AgentArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum AgentCommand {
-    /// 一键初始化（或卸载/查看）Codex / ZCode / Antigravity 的 Hooks 配置
+    /// 一键初始化（或卸载/查看）Codex / ZCode / Antigravity / Claude / DSH 的 Hooks 配置
     Init(AgentInitArgs),
 
     /// 启动本机轻量 Agent 状态聚合服务（默认不开启），实时推送多 Agent 任务到桌面 2
@@ -629,7 +629,15 @@ pub struct AgentInitArgs {
     #[arg(long, alias = "antigravity")]
     pub agy: bool,
 
-    /// 同时初始化全部支持的 Agent（Codex + ZCode + Antigravity）
+    /// 初始化 Claude Desktop / Claude Code 全局 ~/.claude/settings.json 中的 hooks
+    #[arg(long, aliases = ["claude-desktop", "claude-code"])]
+    pub claude: bool,
+
+    /// 初始化 DeepSeek Desktop (dsh) 全局 ~/.dsh/cordis.patch.yml 与监控插件
+    #[arg(long, aliases = ["deepseek", "deepseek-desktop"])]
+    pub dsh: bool,
+
+    /// 同时初始化全部支持的 Agent（Codex + ZCode + Antigravity + Claude + DSH）
     #[arg(long)]
     pub all: bool,
 
@@ -691,7 +699,7 @@ pub struct AgentServeArgs {
 
 #[derive(Debug, Args)]
 pub struct AgentEmitArgs {
-    /// 来源 Agent 标识（codex / zcode / agy）
+    /// 来源 Agent 标识（codex / zcode / agy / claude / dsh）
     #[arg(long)]
     pub agent: String,
 
@@ -800,5 +808,24 @@ mod tests {
         .unwrap();
         assert!(emit.global.host.is_none());
         assert!(emit.global.port.is_none());
+
+        let init_new = Cli::try_parse_from([
+            "code-buddy",
+            "agent",
+            "init",
+            "--claude-desktop",
+            "--deepseek",
+        ])
+        .unwrap();
+        match init_new.command {
+            Commands::Agent(AgentArgs {
+                command: AgentCommand::Init(init),
+            }) => {
+                assert!(init.claude);
+                assert!(init.dsh);
+                assert!(!init.all);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }
