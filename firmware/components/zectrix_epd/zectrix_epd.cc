@@ -739,6 +739,44 @@ extern "C" bool zectrix_epd_matches_shadow_1bpp(zectrix_epd_handle_t handle,
     return std::memcmp(handle->shadow, framebuffer, framebuffer_size) == 0;
 }
 
+extern "C" esp_err_t zectrix_epd_diff_rect_1bpp(
+    zectrix_epd_handle_t handle, const uint8_t* framebuffer,
+    size_t framebuffer_size, zectrix_epd_rect_t* rect) {
+    if (handle == nullptr || framebuffer == nullptr || rect == nullptr ||
+        framebuffer_size != ZECTRIX_EPD_1BPP_FRAME_BYTES) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    MutexGuard guard(handle->mutex);
+    if (!guard.locked() || !handle->shadow_valid) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    int left = kBwStride;
+    int right = 0;
+    int top = kHeight;
+    int bottom = 0;
+    for (int y = 0; y < kHeight; ++y) {
+        const auto offset = static_cast<size_t>(y) * kBwStride;
+        const uint8_t* before = handle->shadow + offset;
+        const uint8_t* after = framebuffer + offset;
+        if (std::memcmp(before, after, kBwStride) == 0) {
+            continue;
+        }
+        top = std::min(top, y);
+        bottom = y + 1;
+        for (int x = 0; x < kBwStride; ++x) {
+            if (before[x] != after[x]) {
+                left = std::min(left, x);
+                right = std::max(right, x + 1);
+            }
+        }
+    }
+    *rect = top == kHeight
+        ? zectrix_epd_rect_t{}
+        : zectrix_epd_rect_t{left * 8, top, (right - left) * 8, bottom - top};
+    return ESP_OK;
+}
+
 extern "C" bool zectrix_epd_matches_shadow_rect_1bpp(
     zectrix_epd_handle_t handle, const zectrix_epd_rect_t* rect,
     const uint8_t* pixels, size_t pixels_size) {

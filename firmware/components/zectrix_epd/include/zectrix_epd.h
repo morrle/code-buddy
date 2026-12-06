@@ -69,6 +69,14 @@ bool zectrix_epd_matches_shadow_1bpp(zectrix_epd_handle_t handle,
                                      const uint8_t* framebuffer,
                                      size_t framebuffer_size);
 
+/** Find the byte-aligned bounds of changes in a 1bpp frame. Returns an empty
+ *  rectangle for an identical frame or ESP_ERR_INVALID_STATE without a baseline.
+ */
+esp_err_t zectrix_epd_diff_rect_1bpp(zectrix_epd_handle_t handle,
+                                    const uint8_t* framebuffer,
+                                    size_t framebuffer_size,
+                                    zectrix_epd_rect_t* rect);
+
 /**
  * True when the driver holds a valid 1bpp shadow baseline and every pixel in
  * `rect` already matches `pixels` (packed MSB-first, 1=white).

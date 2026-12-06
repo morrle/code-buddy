@@ -9,11 +9,11 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "note4_font.h"
+#include "note4_page_manager.h"
 
 namespace {
 
 constexpr char kTag[] = "note4_settings";
-constexpr int kMaxPartialBeforeFull = 8;
 constexpr int kMaxVisibleRows = 6;
 constexpr int kRowHeight = 34;
 constexpr int kRowGap = 5;
@@ -54,49 +54,15 @@ uint16_t NextValueInCycle(uint16_t current, const uint16_t* table, size_t n) {
 
 }  // namespace
 
-Note4SettingsUi::Note4SettingsUi(ZectrixBoard* board, zectrix_epd_handle_t epd,
-                                 Note4Canvas* shared_canvas)
-    : board_(board), epd_(epd), canvas_(shared_canvas) {}
+Note4SettingsUi::Note4SettingsUi(ZectrixBoard* board, Note4PageManager& pages)
+    : board_(board), pages_(pages), canvas_(pages.mutable_canvas()) {}
 
 esp_err_t Note4SettingsUi::PushFull() {
-    if (epd_ == nullptr || canvas_ == nullptr) {
-        return ESP_ERR_INVALID_STATE;
-    }
-    esp_err_t err = zectrix_epd_power_on(epd_);
-    if (err == ESP_OK) {
-        err = zectrix_epd_refresh_full_1bpp(epd_, canvas_->data(), canvas_->size());
-    }
-    zectrix_epd_power_off(epd_);
-    if (err == ESP_OK) {
-        has_base_frame_ = true;
-        partial_count_ = 0;
-    }
-    return err;
+    return pages_.PresentCanvas(true);
 }
 
 esp_err_t Note4SettingsUi::PushPartial(const Note4Rect& rect) {
-    if (epd_ == nullptr || canvas_ == nullptr) {
-        return ESP_ERR_INVALID_STATE;
-    }
-    if (!has_base_frame_ || partial_count_ >= kMaxPartialBeforeFull) {
-        return PushFull();
-    }
-    std::vector<uint8_t> patch;
-    canvas_->ExtractSubRect(rect, &patch);
-    const zectrix_epd_rect_t epd_rect = {rect.x, rect.y, rect.width, rect.height};
-    esp_err_t err = zectrix_epd_power_on(epd_);
-    if (err == ESP_OK) {
-        err = zectrix_epd_refresh_partial_1bpp(epd_, &epd_rect, patch.data(),
-                                               patch.size());
-    }
-    zectrix_epd_power_off(epd_);
-    if (err == ESP_OK) {
-        ++partial_count_;
-    } else {
-        has_base_frame_ = false;
-        partial_count_ = 0;
-    }
-    return err;
+    return pages_.PresentCanvas(false, &rect);
 }
 
 void Note4SettingsUi::DrawMenuScreen(const char* breadcrumb,
@@ -193,7 +159,7 @@ Note4SettingsUi::MenuResult Note4SettingsUi::RunMenuLoop(
     if (initial_full) {
         PushFull();
     } else {
-        PushPartial({0, 28, 400, 272});
+        pages_.PresentCanvas(false);
     }
 
     while (true) {
@@ -355,20 +321,13 @@ void Note4SettingsUi::ShowToast(const char* title, const char* message,
     canvas_->TextUtf8Centered(kBox.x + kBox.width / 2, kBox.y + 56, message,
                               Note4FontZh14(), true);
 
-    if (full_refresh || !has_base_frame_) {
-        PushFull();
-    } else {
-        PushPartial({0, 0, 400, 28});
-        PushPartial({kBox.x, kBox.y, kBox.width + 4, kBox.height + 4});
-    }
+    pages_.PresentCanvas(full_refresh);
 }
 
 void Note4SettingsUi::Run(Note4Config* config, const Note4SettingsCallbacks& cb) {
     if (config == nullptr || canvas_ == nullptr) {
         return;
     }
-    has_base_frame_ = false;
-    partial_count_ = 0;
     size_t root_selected = 0;
 
     auto build_root = [&]() -> std::vector<MenuRow> {
@@ -387,7 +346,7 @@ void Note4SettingsUi::Run(Note4Config* config, const Note4SettingsCallbacks& cb)
     while (true) {
         const MenuResult res = RunMenuLoop("设置", build_root, &root_selected,
                                            kRootFooter, cb, config->global_bold,
-                                           true);
+                                           false);
         if (res == MenuResult::kBack) {
             return;
         }

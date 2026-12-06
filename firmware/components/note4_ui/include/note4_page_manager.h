@@ -57,10 +57,12 @@ public:
     // Shared 1bpp framebuffer (reused by Settings UI to avoid duplicating 15 KB DRAM).
     Note4Canvas* mutable_canvas() { return &canvas_; }
     const Note4Canvas& canvas() const { return canvas_; }
+    esp_err_t PresentCanvas(bool full_refresh, const Note4Rect* region = nullptr);
 
 private:
     static constexpr int kMaxPartialBeforeFull = 10;
 
+    esp_err_t RenderPage(StatusBarState status, bool full_refresh);
     void PrepareStatusBarMetadata(StatusBarState* status) const;
 
     zectrix_epd_handle_t epd_ = nullptr;

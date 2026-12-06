@@ -13,7 +13,8 @@
 #include "note4_status_bar.h"
 #include "note4_version.h"
 #include "zectrix_board.h"
-#include "zectrix_epd.h"
+
+class Note4PageManager;
 
 struct Note4DeviceAboutInfo {
     const char* app_name = "Zectrix NOTE4 Dashboard";
@@ -54,11 +55,7 @@ struct Note4SettingsCallbacks {
 
 class Note4SettingsUi {
 public:
-    Note4SettingsUi(ZectrixBoard* board, zectrix_epd_handle_t epd,
-                    Note4Canvas* shared_canvas = nullptr);
-
-    void SetEpd(zectrix_epd_handle_t epd) { epd_ = epd; }
-    void SetCanvas(Note4Canvas* shared_canvas) { canvas_ = shared_canvas; }
+    Note4SettingsUi(ZectrixBoard* board, Note4PageManager& pages);
 
     // Blocking modal loop for Settings.
     // Returns when user exits root Settings via long-press UP (or long-press OK).
@@ -119,10 +116,8 @@ private:
     bool RunAboutScreen(const Note4Config& config, const Note4SettingsCallbacks& cb);
 
     ZectrixBoard* board_ = nullptr;
-    zectrix_epd_handle_t epd_ = nullptr;
-    Note4Canvas* canvas_ = nullptr;  // Borrowed from PageManager (saves 15 KB DRAM)
-    bool has_base_frame_ = false;
-    int partial_count_ = 0;
+    Note4PageManager& pages_;
+    Note4Canvas* canvas_;  // Borrowed from PageManager (saves 15 KB DRAM)
 };
 
 #endif  // NOTE4_SETTINGS_UI_H_

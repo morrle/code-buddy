@@ -108,7 +108,7 @@ public:
     Note4App()
         : sync_manager_(&wifi_),
           minus_one_(&GlobalTextStream()),
-          settings_ui_(&board_, nullptr) {}
+          settings_ui_(&board_, page_manager_) {}
 
     void Run() {
         ConfigurePowerManagement();
@@ -159,8 +159,6 @@ public:
         }
 
         page_manager_.SetEpd(epd_);
-        settings_ui_.SetEpd(epd_);
-        settings_ui_.SetCanvas(page_manager_.mutable_canvas());
 
         // 1. Permanent system Minus-One Screen (non-replaceable by CLI desktop slots).
         page_manager_.SetMinusOnePage(&minus_one_);
@@ -237,6 +235,7 @@ public:
         int low_battery_hits = 0;
         uint32_t last_stream_rev = GlobalTextStream().Revision();
         bool last_cli_connected = GlobalTextStream().IsCliConnected();
+        bool sync_render_pending = false;
 
         while (true) {
             // 0. Check deferred CLI power actions (reboot / shutdown).
@@ -259,25 +258,39 @@ public:
                 }
             }
 
+            const bool scheduled_sync_running =
+                scheduled_sync_running_.load(std::memory_order_acquire);
+            const int64_t sync_finished_us =
+                scheduled_sync_finished_us_.exchange(0, std::memory_order_acq_rel);
+            if (sync_finished_us != 0) {
+                last_sync_us = sync_finished_us;
+                sync_render_pending = true;
+            }
+
             // Handle deferred Wi-Fi lifecycle notifications safely on app_main.
-            if (wifi_connected_event_.exchange(false, std::memory_order_acq_rel)) {
+            if (!scheduled_sync_running &&
+                wifi_connected_event_.exchange(false, std::memory_order_acq_rel)) {
                 const uint32_t ip =
                     wifi_connected_ip_.load(std::memory_order_acquire);
-                if (cli_server_ != nullptr && wifi_.IsConnected() && ip != 0) {
-                    cli_server_->OnWifiConnected(ip);
+                if (wifi_.IsConnected()) {
+                    if (cli_server_ != nullptr && ip != 0) {
+                        cli_server_->OnWifiConnected(ip);
+                    }
+                    next_wifi_reconnect_us = 0;
+                    wifi_reconnect_attempts = 0;
+                    bg_sync_paused_.store(false, std::memory_order_release);
                 }
-                next_wifi_reconnect_us = 0;
-                wifi_reconnect_attempts = 0;
-                bg_sync_paused_.store(false, std::memory_order_release);
             }
-            if (wifi_stopped_event_.exchange(false, std::memory_order_acq_rel)) {
+            if (!scheduled_sync_running &&
+                wifi_stopped_event_.exchange(false, std::memory_order_acq_rel)) {
                 if (cli_server_ != nullptr && !wifi_.IsConnected()) {
                     cli_server_->OnWifiDisconnected();
                 }
             }
 
             // Hot-reload desktop slots cleanly if CLI added/replaced/removed a .n4p plugin.
-            if (plugins_changed_event_.exchange(false, std::memory_order_acq_rel)) {
+            if (!scheduled_sync_running &&
+                plugins_changed_event_.exchange(false, std::memory_order_acq_rel)) {
                 RebindPlugins();
                 RenderActiveScreen(true);
                 last_plugin_tick_us = esp_timer_get_time();
@@ -330,7 +343,9 @@ public:
 
             // Reflect unexpected Wi-Fi drop immediately, power down unassociated RF,
             // and arm exponential-backoff auto-reconnect when in always-on / standby-net mode.
-            if (wifi_dropped_event_.exchange(false, std::memory_order_acq_rel)) {
+            if (!scheduled_sync_running &&
+                wifi_dropped_event_.exchange(false, std::memory_order_acq_rel) &&
+                !wifi_.IsConnected()) {
                 wifi_.Disconnect();
                 wifi_icon_.store(WifiIconState::kOff, std::memory_order_release);
                 net_alert_.store("网络断开", std::memory_order_release);
@@ -372,10 +387,11 @@ public:
             // while async CLI/Wi-Fi/BLE events wake WaitButton() in <1ms via WakeWait().
             const int64_t wait_now_us = esp_timer_get_time();
             const Note4Config wait_cfg = GetConfigCopy();
-            const TickType_t poll_ticks = ComputeIdleWaitTicks(
-                wait_now_us, wait_cfg, last_minus_one_refresh_us,
-                last_plugin_tick_us, last_plugin_push_render_us, last_sync_us,
-                last_switch_us, last_battery_guard_us, next_wifi_reconnect_us);
+            const TickType_t poll_ticks = sync_render_pending ? 0 :
+                ComputeIdleWaitTicks(wait_now_us, wait_cfg, last_minus_one_refresh_us,
+                                     last_plugin_tick_us, last_plugin_push_render_us,
+                                     last_sync_us, last_switch_us, last_battery_guard_us,
+                                     next_wifi_reconnect_us);
             ZectrixButtonEvent event;
             const bool has_btn = board_.WaitButton(&event, poll_ticks);
 
@@ -394,7 +410,7 @@ public:
                     if (page_manager_.IsShowingMinusOne()) {
                         minus_one_.SetMetrics(SampleMetricsThreadSafe());
                     }
-                    RenderActiveScreen(true);
+                    RenderActiveScreen(false);
                     last_rendered_min = GetLocalTimeSnapshot().first.tm_min;
                     last_switch_us = esp_timer_get_time();
                     last_minus_one_refresh_us = last_switch_us;
@@ -407,7 +423,7 @@ public:
                         if (event.button == ZectrixButton::kDown) {
                             page_manager_.ExitMinusOne();
                             RefreshLocalTime();
-                            RenderActiveScreen(true);
+                            RenderActiveScreen(false);
                             last_rendered_min =
                                 GetLocalTimeSnapshot().first.tm_min;
                             last_switch_us = esp_timer_get_time();
@@ -419,15 +435,15 @@ public:
                                 page_manager_.ShowMinusOne()) {
                                 minus_one_.SetMetrics(SampleMetricsThreadSafe());
                                 last_stream_rev = GlobalTextStream().Revision();
-                                RenderActiveScreen(true);
+                                RenderActiveScreen(false);
                                 last_minus_one_refresh_us = esp_timer_get_time();
                             } else if (CycleVisiblePage(-1)) {
-                                RenderActiveScreen(true);
+                                RenderActiveScreen(false);
                                 last_switch_us = esp_timer_get_time();
                             }
                         } else if (event.button == ZectrixButton::kDown) {
                             if (CycleVisiblePage(1)) {
-                                RenderActiveScreen(true);
+                                RenderActiveScreen(false);
                                 last_switch_us = esp_timer_get_time();
                             }
                         }
@@ -466,7 +482,8 @@ public:
                     } else {
                         if (event.button == ZectrixButton::kOk) {
                             ESP_LOGI(kTag, "OK pressed: manual sync & refresh");
-                            if (HasWifiCredentials() &&
+                            if (!scheduled_sync_running_.load(std::memory_order_acquire) &&
+                                HasWifiCredentials() &&
                                 GetConfigCopy().wifi_mode !=
                                     Note4WifiMode::kOffline) {
                                 RunSyncAll(true, nullptr);
@@ -496,6 +513,16 @@ public:
 
             const int64_t now_us = esp_timer_get_time();
             const Note4Config cfg = GetConfigCopy();
+
+            if (sync_render_pending) {
+                sync_render_pending = false;
+                if (page_manager_.IsShowingMinusOne()) {
+                    page_manager_.RefreshStatusBarPartial(BuildStatusBarState());
+                } else {
+                    RenderActiveScreen(false);
+                    last_rendered_min = GetLocalTimeSnapshot().first.tm_min;
+                }
+            }
 
             // Active-only Minus-One Screen updates (ZERO polling/refresh on other pages).
             if (page_manager_.IsShowingMinusOne()) {
@@ -533,7 +560,8 @@ public:
 
             // Automatic Wi-Fi reconnect with exponential backoff for always-on /
             // standby-network mode (keeps long-running Desktop 2 alive across AP hiccups).
-            if (next_wifi_reconnect_us > 0 && now_us >= next_wifi_reconnect_us) {
+            if (!scheduled_sync_running && next_wifi_reconnect_us > 0 &&
+                now_us >= next_wifi_reconnect_us) {
                 if (cfg.wifi_ssid[0] != '\0' &&
                     cfg.wifi_mode != Note4WifiMode::kOffline &&
                     (cfg.wifi_mode == Note4WifiMode::kAlwaysOn ||
@@ -573,24 +601,17 @@ public:
                 }
             }
 
-            // Scheduled periodic network sync (skipped when Wi-Fi unconfigured,
-            // offline mode, or disconnected).
+            // Let the UI keep consuming input while timed network sync runs.
             const int64_t sync_interval_us =
                 static_cast<int64_t>(
                     std::max<uint16_t>(5, cfg.refresh_interval_min)) *
                 60LL * 1000000LL;
-            if (cfg.wifi_ssid[0] != '\0' &&
+            if (!scheduled_sync_running && cfg.wifi_ssid[0] != '\0' &&
                 cfg.wifi_mode != Note4WifiMode::kOffline &&
                 !bg_sync_paused_.load(std::memory_order_acquire) &&
                 (now_us - last_sync_us) >= sync_interval_us) {
-                RunSyncAll(false, nullptr);
-                last_sync_us = esp_timer_get_time();
-                RefreshLocalTime();
-                if (!page_manager_.IsShowingMinusOne()) {
-                    RenderActiveScreen(true);
-                }
-                last_rendered_min = GetLocalTimeSnapshot().first.tm_min;
-                continue;
+                last_sync_us = now_us;
+                StartScheduledSync();
             }
 
             // Automatic desktop page rotation (only when on desktop pages).
@@ -602,7 +623,7 @@ public:
                 if ((now_us - last_switch_us) >= sw_us) {
                     last_switch_us = now_us;
                     if (CycleVisiblePage(1)) {
-                        RenderActiveScreen(true);
+                        RenderActiveScreen(false);
                     }
                 }
             }
@@ -689,10 +710,13 @@ private:
         if (pending_power_action_.load(std::memory_order_acquire) != 0) {
             clamp_until(power_action_at_us_.load(std::memory_order_acquire));
         }
-        if (wifi_connected_event_.load(std::memory_order_acquire) ||
-            wifi_stopped_event_.load(std::memory_order_acquire) ||
-            wifi_dropped_event_.load(std::memory_order_acquire) ||
-            plugins_changed_event_.load(std::memory_order_acquire) ||
+        const bool sync_running = scheduled_sync_running_.load(std::memory_order_acquire);
+        if ((!sync_running &&
+             (wifi_connected_event_.load(std::memory_order_acquire) ||
+              wifi_stopped_event_.load(std::memory_order_acquire) ||
+              wifi_dropped_event_.load(std::memory_order_acquire) ||
+              plugins_changed_event_.load(std::memory_order_acquire))) ||
+            scheduled_sync_finished_us_.load(std::memory_order_acquire) != 0 ||
             full_render_requested_.load(std::memory_order_acquire) ||
             status_bar_dirty_.load(std::memory_order_acquire)) {
             wait_us = 0;
@@ -726,7 +750,7 @@ private:
             }
         }
 
-        if (cfg.wifi_ssid[0] != '\0' &&
+        if (!sync_running && cfg.wifi_ssid[0] != '\0' &&
             cfg.wifi_mode != Note4WifiMode::kOffline &&
             !bg_sync_paused_.load(std::memory_order_acquire)) {
             const int64_t sync_iv_us =
@@ -736,7 +760,7 @@ private:
             clamp_until(last_sync_us + sync_iv_us);
         }
 
-        if (next_wifi_reconnect_us > 0) {
+        if (!sync_running && next_wifi_reconnect_us > 0) {
             clamp_until(next_wifi_reconnect_us);
         }
 
@@ -1138,6 +1162,25 @@ private:
         return false;
     }
 
+    void StartScheduledSync() {
+        scheduled_sync_running_.store(true, std::memory_order_release);
+        // Sync writes NVS, so this task needs an internal-RAM stack.
+        if (xTaskCreate(
+                [](void* arg) {
+                    auto& app = *static_cast<Note4App*>(arg);
+                    app.RunSyncAll(false, nullptr);
+                    app.scheduled_sync_finished_us_.store(
+                        esp_timer_get_time(), std::memory_order_release);
+                    app.scheduled_sync_running_.store(false, std::memory_order_release);
+                    app.board_.WakeWait();
+                    vTaskDelete(nullptr);
+                },
+                "note4_sync", 11264, this, 1, nullptr) != pdPASS) {
+            scheduled_sync_running_.store(false, std::memory_order_release);
+            ESP_LOGW(kTag, "could not start scheduled network sync");
+        }
+    }
+
     void RunSyncAll(bool manual_trigger,
                     std::function<void(const char*)> ui_progress) {
         std::lock_guard<std::mutex> lock(sync_mutex_);
@@ -1150,8 +1193,6 @@ private:
                 wifi_icon_.store(icon, std::memory_order_release);
                 if (ui_progress) {
                     ui_progress(msg);
-                } else {
-                    page_manager_.RefreshStatusBarPartial(BuildStatusBarState());
                 }
             });
 
@@ -1239,6 +1280,13 @@ private:
         Note4SettingsCallbacks cb;
         cb.get_status_bar = [this]() { return BuildStatusBarState(); };
         cb.on_config_changed = [this](const Note4Config& cfg) {
+            const Note4Config previous = GetConfigCopy();
+            const bool wifi_policy_changed = cfg.wifi_mode != previous.wifi_mode ||
+                                             cfg.standby_network != previous.standby_network;
+            std::unique_lock<std::mutex> sync_lock(sync_mutex_, std::defer_lock);
+            if (wifi_policy_changed) {
+                sync_lock.lock();
+            }
             esp_err_t save_err = ESP_OK;
             {
                 std::lock_guard<std::mutex> lock(config_mutex_);
@@ -1255,7 +1303,9 @@ private:
             }
             ApplyRuntimeConfig();
             if (cfg.wifi_mode == Note4WifiMode::kOnDemand &&
-                !cfg.standby_network && wifi_.IsConnected()) {
+                !cfg.standby_network && wifi_.IsConnected() &&
+                (wifi_policy_changed ||
+                 !scheduled_sync_running_.load(std::memory_order_acquire))) {
                 wifi_.Disconnect();
                 wifi_icon_.store(WifiIconState::kOff, std::memory_order_release);
             }
@@ -1273,6 +1323,7 @@ private:
             RunSyncAll(true, std::move(on_progress));
         };
         cb.on_reprovision_wifi = [this]() {
+            std::lock_guard<std::mutex> lock(sync_mutex_);
             wifi_.Disconnect();
             wifi_icon_.store(WifiIconState::kOff, std::memory_order_release);
             net_alert_.store(nullptr, std::memory_order_release);
@@ -1354,6 +1405,8 @@ private:
     std::atomic<BleIconState> ble_icon_{BleIconState::kOff};
     std::atomic<const char*> net_alert_{nullptr};
     std::atomic<bool> bg_sync_paused_{false};
+    std::atomic<bool> scheduled_sync_running_{false};
+    std::atomic<int64_t> scheduled_sync_finished_us_{0};
     std::atomic<bool> wifi_dropped_event_{false};
     std::atomic<bool> wifi_connected_event_{false};
     std::atomic<uint32_t> wifi_connected_ip_{0};

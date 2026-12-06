@@ -2,6 +2,9 @@
 
 #include <vector>
 
+#include "esp_log.h"
+#include "esp_timer.h"
+
 Note4PageManager::Note4PageManager(zectrix_epd_handle_t epd) : epd_(epd) {}
 
 bool Note4PageManager::ShowMinusOne() {
@@ -74,135 +77,88 @@ void Note4PageManager::PrepareStatusBarMetadata(StatusBarState* status) const {
 }
 
 esp_err_t Note4PageManager::RenderFull(StatusBarState status) {
-    if (epd_ == nullptr) {
-        return ESP_ERR_INVALID_STATE;
-    }
-    canvas_.Clear(true);
-    PrepareStatusBarMetadata(&status);
-
-    Note4StatusBar::Render(canvas_, status);
-    if (ActivePage() != nullptr) {
-        ActivePage()->Render(canvas_, Note4StatusBar::kContentRect);
-    }
-
-    esp_err_t err = zectrix_epd_power_on(epd_);
-    if (err == ESP_OK) {
-        err = zectrix_epd_refresh_full_1bpp(epd_, canvas_.data(), canvas_.size());
-    }
-    zectrix_epd_power_off(epd_);
-
-    if (err == ESP_OK) {
-        has_base_frame_ = true;
-        partial_count_ = 0;
-    }
-    return err;
+    return RenderPage(status, true);
 }
 
 esp_err_t Note4PageManager::RenderPartial(StatusBarState status) {
-    if (epd_ == nullptr) {
-        return ESP_ERR_INVALID_STATE;
-    }
-    if (!has_base_frame_) {
-        return RenderFull(status);
-    }
+    return RenderPage(status, false);
+}
 
+esp_err_t Note4PageManager::RenderPage(StatusBarState status, bool full_refresh) {
     canvas_.Clear(true);
     PrepareStatusBarMetadata(&status);
 
     Note4StatusBar::Render(canvas_, status);
-    if (ActivePage() != nullptr) {
-        ActivePage()->Render(canvas_, Note4StatusBar::kContentRect);
+    if (auto* page = ActivePage()) {
+        page->Render(canvas_, Note4StatusBar::kContentRect);
     }
-
-    // Skip hardware EPD refresh completely when the rendered frame is identical
-    // to what is already on screen (eliminates idle heartbeat flashes & wear).
-    if (zectrix_epd_matches_shadow_1bpp(epd_, canvas_.data(), canvas_.size())) {
-        return ESP_OK;
-    }
-
-    if (partial_count_ >= kMaxPartialBeforeFull) {
-        esp_err_t err = zectrix_epd_power_on(epd_);
-        if (err == ESP_OK) {
-            err = zectrix_epd_refresh_full_1bpp(epd_, canvas_.data(), canvas_.size());
-        }
-        zectrix_epd_power_off(epd_);
-        if (err == ESP_OK) {
-            has_base_frame_ = true;
-            partial_count_ = 0;
-        }
-        return err;
-    }
-
-    const zectrix_epd_rect_t full_rect = {0, 0, Note4Canvas::kWidth,
-                                          Note4Canvas::kHeight};
-    esp_err_t err = zectrix_epd_power_on(epd_);
-    if (err == ESP_OK) {
-        err = zectrix_epd_refresh_partial_1bpp(epd_, &full_rect, canvas_.data(),
-                                               canvas_.size());
-    }
-    zectrix_epd_power_off(epd_);
-
-    if (err == ESP_OK) {
-        ++partial_count_;
-    } else {
-        // EPD invalidates its shadow baseline on partial error; force full refresh next time.
-        has_base_frame_ = false;
-        partial_count_ = 0;
-    }
-    return err;
+    return PresentCanvas(full_refresh);
 }
 
 esp_err_t Note4PageManager::RefreshStatusBarPartial(StatusBarState status) {
-    if (epd_ == nullptr) {
-        return ESP_ERR_INVALID_STATE;
-    }
     if (!has_base_frame_) {
         return RenderFull(status);
     }
 
     PrepareStatusBarMetadata(&status);
     Note4StatusBar::Render(canvas_, status);
+    return PresentCanvas(false, &Note4StatusBar::kRect);
+}
 
-    std::vector<uint8_t> patch;
-    canvas_.ExtractSubRect(Note4StatusBar::kRect, &patch);
-    const zectrix_epd_rect_t epd_rect = {
-        Note4StatusBar::kRect.x,
-        Note4StatusBar::kRect.y,
-        Note4StatusBar::kRect.width,
-        Note4StatusBar::kRect.height,
-    };
-
-    if (zectrix_epd_matches_shadow_rect_1bpp(epd_, &epd_rect, patch.data(),
-                                             patch.size())) {
-        return ESP_OK;
+esp_err_t Note4PageManager::PresentCanvas(bool full_refresh, const Note4Rect* region) {
+    if (epd_ == nullptr) {
+        return ESP_ERR_INVALID_STATE;
     }
 
+    bool full = full_refresh || !has_base_frame_;
+    zectrix_epd_rect_t rect = {};
+    std::vector<uint8_t> patch;
+    if (!full && region == nullptr) {
+        // The physical frame may contain Settings or a different desktop.
+        const esp_err_t diff = zectrix_epd_diff_rect_1bpp(
+            epd_, canvas_.data(), canvas_.size(), &rect);
+        if (diff == ESP_OK && rect.width == 0) {
+            return ESP_OK;
+        }
+        full = diff != ESP_OK;
+    } else if (!full) {
+        rect = {region->x, region->y, region->width, region->height};
+        canvas_.ExtractSubRect(*region, &patch);
+        if (zectrix_epd_matches_shadow_rect_1bpp(epd_, &rect, patch.data(),
+                                                 patch.size())) {
+            return ESP_OK;
+        }
+    }
+
+    full = full || partial_count_ >= kMaxPartialBeforeFull;
+    if (!full && patch.empty()) {
+        canvas_.ExtractSubRect({rect.x, rect.y, rect.width, rect.height}, &patch);
+    }
+
+    const int64_t start_us = esp_timer_get_time();
     esp_err_t err = zectrix_epd_power_on(epd_);
     if (err == ESP_OK) {
-        err = zectrix_epd_refresh_partial_1bpp(epd_, &epd_rect, patch.data(),
-                                               patch.size());
+        err = full ? zectrix_epd_refresh_full_1bpp(epd_, canvas_.data(), canvas_.size())
+                   : zectrix_epd_refresh_partial_1bpp(epd_, &rect, patch.data(),
+                                                      patch.size());
     }
-    zectrix_epd_power_off(epd_);
-    if (err != ESP_OK) {
-        has_base_frame_ = false;
-        partial_count_ = 0;
+    const esp_err_t off_err = zectrix_epd_power_off(epd_);
+    if (err == ESP_OK) {
+        err = off_err;
+    }
+    has_base_frame_ = err == ESP_OK;
+    partial_count_ = has_base_frame_ && !full ? partial_count_ + 1 : 0;
+
+    const int64_t duration_ms = (esp_timer_get_time() - start_us) / 1000;
+    if (duration_ms >= 1000) {
+        ESP_LOGI("note4_display", "%s refresh took %lld ms (%s)",
+                 full ? "full" : "partial", static_cast<long long>(duration_ms),
+                 esp_err_to_name(err));
     }
     return err;
 }
 
 esp_err_t Note4PageManager::ClearDisplay() {
-    if (epd_ == nullptr) {
-        return ESP_ERR_INVALID_STATE;
-    }
     canvas_.Clear(true);
-    esp_err_t err = zectrix_epd_power_on(epd_);
-    if (err == ESP_OK) {
-        err = zectrix_epd_refresh_full_1bpp(epd_, canvas_.data(), canvas_.size());
-    }
-    zectrix_epd_power_off(epd_);
-    if (err == ESP_OK) {
-        has_base_frame_ = true;
-        partial_count_ = 0;
-    }
-    return err;
+    return PresentCanvas(true);
 }
