@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > **Single Source of Truth**: The project version is maintained in the root [`VERSION`](./VERSION) file and automatically injected into both the ESP-IDF firmware and the Rust CLI at build time. Use `python3 scripts/release.py` to bump versions and create annotated release tags with changelog notes.
 
+## [0.5.7] - 2026-12-06
+
+### Fixed
+- Keep desktop navigation and Settings responsive during scheduled Wi-Fi sync by running the sync in a separate task.
+- Use partial e-paper refreshes for desktop switches and Settings navigation. Skip unchanged frames, limit updates to the changed region, and periodically use a full refresh to clear ghosting.
+- Remove forced full refreshes after scheduled sync to reduce display activity on standby.
+
 ## [0.5.6] - 2026-12-03
 
 ### Added
@@ -96,6 +103,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Cross-platform **Rust Companion CLI** (`cli/`) supporting Bluetooth BLE, Wi-Fi (mDNS + HTTP/WebSocket), and USB-Serial/JTAG for device discovery, `.n4p` plugin management, live `logs -f`, log/HTTP/WS streaming, Wi-Fi/location setup, hardware diagnostics, and firmware backup.
 - GitHub Actions CI/CD workflow (`.github/workflows/build.yml`) outputting merged ESP32-S3 firmware images, macOS/Windows CLI binaries, SHA-256 checksums, and GitHub Releases on `v*` tags.
 
+[0.5.7]: https://github.com/morrle/code-buddy/compare/v0.5.6...v0.5.7
 [0.5.6]: https://github.com/morrle/code-buddy/compare/v0.5.5...v0.5.6
 [0.5.5]: https://github.com/morrle/code-buddy/compare/v0.5.4...v0.5.5
 [0.5.4]: https://github.com/morrle/code-buddy/compare/v0.5.3...v0.5.4

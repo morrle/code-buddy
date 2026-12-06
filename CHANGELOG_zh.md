@@ -8,6 +8,13 @@
 
 > **版本号唯一数据源**：全项目版本号统一维护在根目录 [`VERSION`](./VERSION)，编译时自动注入 ESP-IDF 固件与 Rust CLI。发版时请使用 `python3 scripts/release.py` 一键更新版本号、生成变更日志章节并创建带更新说明的 Git Tag。
 
+## [0.5.7] - 2026-12-06
+
+### 修复
+- 定时 Wi-Fi 同步移到后台任务，避免同步期间阻塞桌面切换和设置操作。
+- 桌面切换与进出设置优先局刷，仅更新变化区域，并定期全刷以清理残影。相同画面跳过屏幕刷新。
+- 定时同步结束后按画面变化更新，减少待机期间的墨水屏刷新。
+
 ## [0.5.6] - 2026-12-03
 
 ### 新增
@@ -95,6 +102,7 @@
 - 跨平台 **Rust 配套 CLI**（`cli/`）：支持蓝牙 BLE、Wi-Fi（mDNS + HTTP/WebSocket）与 USB 串口三通道连接，提供设备扫描连接、`.n4p` 插件管理、`logs -f` 实时日志、日志/HTTP/WS 推流、配网/定位、硬件诊断与固件备份功能。
 - 配置 GitHub Actions CI/CD 工作流（`.github/workflows/build.yml`），在推送 `v*` 标签时自动构建合并固件镜像、macOS/Windows CLI 二进制与 SHA-256 校验文件并发布 GitHub Release。
 
+[0.5.7]: https://github.com/morrle/code-buddy/compare/v0.5.6...v0.5.7
 [0.5.6]: https://github.com/morrle/code-buddy/compare/v0.5.5...v0.5.6
 [0.5.5]: https://github.com/morrle/code-buddy/compare/v0.5.4...v0.5.5
 [0.5.4]: https://github.com/morrle/code-buddy/compare/v0.5.3...v0.5.4
